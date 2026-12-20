@@ -1,0 +1,64 @@
+# Build outputs & CMake
+build/
+build-*/
+cmake-build-*/
+out/
+_deps/
+.deps/
+Testing/
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+cmake_install.cmake
+compile_commands.json
+Makefile
+*.ninja
+.ninja_deps
+.ninja_log
+
+# Compiled binaries & libraries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.dSYM/
+
+# MovieBlast runtime data, thumbnail cache & secrets
+movieblast-data/
+movieblast.cfg
+movieblast.cfg.tmp
+thumbs/
+*.mbth
+*.vault
+credentials.vault
+favourites.cfg
+
+# Mobile / Apple / Android IDE build artifacts
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+.gradle/
+local.properties
+*.apk
+*.aab
+*.ipa
+
+# Editors, language servers & OS files
+.cache/
+.clangd/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
