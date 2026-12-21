@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/LaunchHandoff.hpp"
+#include "core/RemoteSeekMode.hpp"
 #include "media/MediaEngine.hpp"
 #include "media/ThumbnailService.hpp"
 #include "subtitles/SubtitleRenderer.hpp"
@@ -9,11 +11,20 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace movieblast::platform {
+
+enum class DeviceFormFactor : std::uint8_t {
+    Auto = 0, // Desktop / unknown: adapts dynamically to window aspect & touch
+    Tv,       // Apple TV, Android TV, or forced TV mode
+    Phone,    // iOS / Android phone, or forced Phone mode
+};
+
+DeviceFormFactor detectPlatformFormFactor() noexcept;
 
 enum class UiCommand : std::uint8_t {
     None = 0,
@@ -35,6 +46,7 @@ enum class UiCommand : std::uint8_t {
 struct SeekDirectionEdge {
     int direction { 0 }; // -1 = Left, +1 = Right
     bool pressed { false };
+    bool discrete { false }; // CEC compatibility: one step per distinct press, no hold timer.
 };
 
 struct PointerEvent {
@@ -61,7 +73,11 @@ struct TouchEvent {
 struct FrameEvents {
     bool quitRequested { false };
     bool focusLost { false };
+    bool enteredBackground { false };
+    bool enteredForeground { false };
+    bool renderReset { false };
     bool anyActivity { false };
+    int verticalNavigation { 0 };
     std::vector<UiCommand> commands;
     std::vector<SeekDirectionEdge> seekEdges;
     std::vector<char> typedChars;
@@ -78,6 +94,10 @@ struct PlatformConfig {
     bool hidden { false };
 };
 
+// Decode the Android UI thread's coalesced state. Also used by input regression tests.
+void appendRemoteDirectionEvents(FrameEvents& events, int& activeDirection, std::uint32_t snapshot,
+                                 core::RemoteSeekMode mode = core::RemoteSeekMode::Auto);
+
 class SdlPlatform {
 public:
     SdlPlatform();
@@ -89,7 +109,8 @@ public:
     bool initialize(const PlatformConfig& config, std::string* errorOut = nullptr);
     void shutdown();
 
-    FrameEvents pollEvents(bool textEntryActive = false);
+    FrameEvents pollEvents(bool textEntryActive = false, bool simulateTouchWithMouse = false);
+    void setRemoteSeekMode(core::RemoteSeekMode mode) noexcept { remoteSeekMode_ = mode; }
 
     // GPU textures for streaming video, 10s preview thumbnail, and rendered Unicode subtitles.
     void uploadVideoFrame(const media::VideoFrame& frame);
@@ -104,13 +125,16 @@ public:
     int uploadedThumbnailSegment() const noexcept { return uploadedThumbSeg_; }
     void clearThumbnail();
 
-    void uploadSubtitle(const subtitles::RenderedSubtitleBitmap& bitmap);
+    void uploadSubtitle(const subtitles::RenderedSubtitleBitmap& bitmap, float pixelScale = 1.0f);
     void renderSubtitle(int centerX, int bottomY);
     bool hasSubtitle() const noexcept { return subtitleTexture_ != nullptr; }
     void clearSubtitle();
 
     void toggleFullscreen();
+    std::optional<core::LaunchHandoffRequest> pollPendingHandoff() const;
+    kit2d::Point windowSize() const;
     kit2d::Point outputSize() const;
+    kit2d::Point physicalOutputSize() const;
     kit2d::Graphics& graphics() noexcept { return graphics_; }
     SDL_Renderer* sdlRenderer() const noexcept;
     SDL_Window* sdlWindow() const noexcept;
@@ -133,11 +157,15 @@ private:
     SDL_Texture* subtitleTexture_ { nullptr };
     int subtitleW_ { 0 };
     int subtitleH_ { 0 };
+    float subtitlePixelScale_ { 1.0f };
 
     std::unordered_map<SDL_JoystickID, SDL_Gamepad*> gamepads_;
     std::unordered_map<SDL_JoystickID, int> stickHorizState_;
     bool hasActiveFinger_ { false };
     SDL_FingerID activeFingerId_ { 0 };
+    bool mouseTouchHeld_ { false };
+    int remoteActiveDirection_ { 0 };
+    core::RemoteSeekMode remoteSeekMode_ { core::RemoteSeekMode::Cec };
 };
 
 } // namespace movieblast::platform

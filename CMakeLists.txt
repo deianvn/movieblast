@@ -16,22 +16,75 @@ endif()
 option(MOVIEBLAST_BUILD_TESTS "Build MovieBlast unit and integration tests" ON)
 option(MOVIEBLAST_ENABLE_LIBVLC "Enable LibVLC playback backend when installed" ON)
 option(MOVIEBLAST_FETCH_LIBSMB2 "Fetch libsmb2 via KitFS for full SMB2/SMB3 browsing" ON)
+option(MOVIEBLAST_USE_BUNDLED_SDL3 "Build SDL3 from source instead of find_package" OFF)
+set(MOVIEBLAST_SDL3_SOURCE_DIR "" CACHE PATH "Optional path to local SDL3 checkout")
 set(MOVIEBLAST_KIT2D_SOURCE_DIR "" CACHE PATH "Optional path to local kit2d checkout")
 set(MOVIEBLAST_KITFS_SOURCE_DIR "" CACHE PATH "Optional path to local kitfs checkout")
 set(MOVIEBLAST_VLC_DIR "" CACHE PATH "Optional path to VLC root (e.g. /Applications/VLC.app/Contents/MacOS)")
+set(MOVIEBLAST_ANDROID_LIBVLC_SO "" CACHE FILEPATH "Optional path to Android libvlc.so extracted from libvlc-all AAR")
+set(MOVIEBLAST_ANDROID_VLC_INCLUDE_DIR "" CACHE PATH "Optional path to VLC C headers (containing vlc/vlc.h) for Android")
 
 find_package(Threads REQUIRED)
+
+set(_mb_ttf_default ON)
+if(APPLE)
+    set(_mb_ttf_default OFF) # Keep native CoreText on Apple platforms.
+endif()
+option(MOVIEBLAST_USE_TTF_SUBTITLES "Use Kit2D SDL3_ttf subtitles" ${_mb_ttf_default})
 
 # -----------------------------------------------------------------------------
 # SDL3
 # -----------------------------------------------------------------------------
-find_package(SDL3 3.2.12 CONFIG QUIET)
-if(NOT TARGET SDL3::SDL3)
-    find_package(PkgConfig QUIET)
-    if(PkgConfig_FOUND)
-        pkg_check_modules(SDL3_PC QUIET IMPORTED_TARGET sdl3)
-        if(SDL3_PC_FOUND)
-            add_library(SDL3::SDL3 ALIAS PkgConfig::SDL3_PC)
+if(ANDROID OR MOVIEBLAST_USE_BUNDLED_SDL3)
+    if(NOT TARGET SDL3::SDL3)
+        if(MOVIEBLAST_SDL3_SOURCE_DIR AND EXISTS "${MOVIEBLAST_SDL3_SOURCE_DIR}/CMakeLists.txt")
+            set(_mb_sdl3_dir "${MOVIEBLAST_SDL3_SOURCE_DIR}")
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../fishing-arcade/.deps/SDL3-3.2.12/CMakeLists.txt")
+            set(_mb_sdl3_dir "${CMAKE_CURRENT_SOURCE_DIR}/../fishing-arcade/.deps/SDL3-3.2.12")
+        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../drive-or-hyde/.deps/verified/9734f308e130c64a2b4df6bca5884c5aca577ee6c7c77ab3379474ea85e51f96/SDL3-3.2.12/CMakeLists.txt")
+            set(_mb_sdl3_dir "${CMAKE_CURRENT_SOURCE_DIR}/../drive-or-hyde/.deps/verified/9734f308e130c64a2b4df6bca5884c5aca577ee6c7c77ab3379474ea85e51f96/SDL3-3.2.12")
+        else()
+            include(FetchContent)
+            FetchContent_Declare(
+                SDL3
+                URL https://github.com/libsdl-org/SDL/releases/download/release-3.2.12/SDL3-3.2.12.tar.gz
+                URL_HASH SHA256=9734f308e130c64a2b4df6bca5884c5aca577ee6c7c77ab3379474ea85e51f96
+            )
+            set(SDL_SHARED ON CACHE BOOL "" FORCE)
+            set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+            set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+            set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+            set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+            set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+            FetchContent_MakeAvailable(SDL3)
+        endif()
+
+        if(DEFINED _mb_sdl3_dir)
+            set(_mb_saved_shared "${BUILD_SHARED_LIBS}")
+            set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
+            set(SDL_SHARED ON CACHE BOOL "" FORCE)
+            set(SDL_STATIC OFF CACHE BOOL "" FORCE)
+            set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+            set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+            set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+            set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+            add_subdirectory("${_mb_sdl3_dir}" "${CMAKE_CURRENT_BINARY_DIR}/sdl3-build" EXCLUDE_FROM_ALL)
+            if(_mb_saved_shared)
+                set(BUILD_SHARED_LIBS "${_mb_saved_shared}" CACHE BOOL "" FORCE)
+            else()
+                set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+            endif()
+        endif()
+    endif()
+else()
+    find_package(SDL3 3.2.12 CONFIG QUIET)
+    if(NOT TARGET SDL3::SDL3)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(SDL3_PC QUIET IMPORTED_TARGET sdl3)
+            if(SDL3_PC_FOUND)
+                add_library(SDL3::SDL3 ALIAS PkgConfig::SDL3_PC)
+            endif()
         endif()
     endif()
 endif()
@@ -42,7 +95,17 @@ endif()
 # -----------------------------------------------------------------------------
 # kit2d (v0.7, external backend bridged over SDL3)
 # -----------------------------------------------------------------------------
+if(MOVIEBLAST_USE_TTF_SUBTITLES)
+    include(cmake/MovieBlastSdlTtf.cmake)
+    set(KIT2D_BUILD_TEXT ON CACHE BOOL "Build fonts for MovieBlast subtitles" FORCE)
+endif()
 set(KIT2D_BACKEND "external" CACHE STRING "Use MovieBlast SDL3 external backend for kit2d" FORCE)
+if(NOT TARGET SDL3_ttf::SDL3_ttf AND NOT ANDROID)
+    find_package(SDL3_ttf 3.2 CONFIG QUIET)
+endif()
+if(TARGET SDL3_ttf::SDL3_ttf)
+    set(KIT2D_BUILD_TEXT ON CACHE BOOL "Use smooth KitFS browser fonts" FORCE)
+endif()
 set(KIT2D_ASYNC_ASSETS OFF CACHE BOOL "Disable kit2d async asset worker threads" FORCE)
 set(KIT2D_BUILD_EXAMPLE OFF CACHE BOOL "Disable kit2d example" FORCE)
 set(KIT2D_BUILD_ATLAS OFF CACHE BOOL "Disable kit2d atlas CLI" FORCE)
@@ -110,37 +173,50 @@ set(MOVIEBLAST_VLC_RPATH "")
 set(MOVIEBLAST_VLC_PLUGINS_DIR "")
 
 if(MOVIEBLAST_ENABLE_LIBVLC)
-    set(_vlc_search_roots "")
-    if(MOVIEBLAST_VLC_DIR)
-        list(APPEND _vlc_search_roots "${MOVIEBLAST_VLC_DIR}")
-    endif()
-    if(APPLE)
-        list(APPEND _vlc_search_roots
-            "/Applications/VLC.app/Contents/MacOS"
-            "$ENV{HOME}/Applications/VLC.app/Contents/MacOS"
-        )
-    endif()
-
-    foreach(_root IN LISTS _vlc_search_roots)
-        if(EXISTS "${_root}/include/vlc/vlc.h" AND EXISTS "${_root}/lib/libvlc.dylib")
-            set(MOVIEBLAST_VLC_INCLUDE_DIR "${_root}/include")
-            set(MOVIEBLAST_VLC_LIBRARY "${_root}/lib/libvlc.dylib")
-            set(MOVIEBLAST_VLC_RPATH "${_root}/lib")
-            if(EXISTS "${_root}/plugins")
-                set(MOVIEBLAST_VLC_PLUGINS_DIR "${_root}/plugins")
-            endif()
+    if(ANDROID)
+        if(MOVIEBLAST_ANDROID_LIBVLC_SO AND EXISTS "${MOVIEBLAST_ANDROID_LIBVLC_SO}" AND
+           MOVIEBLAST_ANDROID_VLC_INCLUDE_DIR AND EXISTS "${MOVIEBLAST_ANDROID_VLC_INCLUDE_DIR}/vlc/vlc.h")
+            add_library(movieblast_android_vlc SHARED IMPORTED)
+            set_target_properties(movieblast_android_vlc PROPERTIES
+                IMPORTED_LOCATION "${MOVIEBLAST_ANDROID_LIBVLC_SO}"
+                INTERFACE_INCLUDE_DIRECTORIES "${MOVIEBLAST_ANDROID_VLC_INCLUDE_DIR}"
+            )
             set(MOVIEBLAST_HAS_LIBVLC 1)
-            break()
+            set(MOVIEBLAST_VLC_TARGET movieblast_android_vlc)
         endif()
-    endforeach()
+    else()
+        set(_vlc_search_roots "")
+        if(MOVIEBLAST_VLC_DIR)
+            list(APPEND _vlc_search_roots "${MOVIEBLAST_VLC_DIR}")
+        endif()
+        if(APPLE)
+            list(APPEND _vlc_search_roots
+                "/Applications/VLC.app/Contents/MacOS"
+                "$ENV{HOME}/Applications/VLC.app/Contents/MacOS"
+            )
+        endif()
 
-    if(NOT MOVIEBLAST_HAS_LIBVLC)
-        find_package(PkgConfig QUIET)
-        if(PkgConfig_FOUND)
-            pkg_check_modules(LIBVLC_PC QUIET IMPORTED_TARGET libvlc)
-            if(LIBVLC_PC_FOUND)
+        foreach(_root IN LISTS _vlc_search_roots)
+            if(EXISTS "${_root}/include/vlc/vlc.h" AND EXISTS "${_root}/lib/libvlc.dylib")
+                set(MOVIEBLAST_VLC_INCLUDE_DIR "${_root}/include")
+                set(MOVIEBLAST_VLC_LIBRARY "${_root}/lib/libvlc.dylib")
+                set(MOVIEBLAST_VLC_RPATH "${_root}/lib")
+                if(EXISTS "${_root}/plugins")
+                    set(MOVIEBLAST_VLC_PLUGINS_DIR "${_root}/plugins")
+                endif()
                 set(MOVIEBLAST_HAS_LIBVLC 1)
-                set(MOVIEBLAST_VLC_TARGET PkgConfig::LIBVLC_PC)
+                break()
+            endif()
+        endforeach()
+
+        if(NOT MOVIEBLAST_HAS_LIBVLC AND NOT CMAKE_CROSSCOMPILING)
+            find_package(PkgConfig QUIET)
+            if(PkgConfig_FOUND)
+                pkg_check_modules(LIBVLC_PC QUIET IMPORTED_TARGET libvlc)
+                if(LIBVLC_PC_FOUND)
+                    set(MOVIEBLAST_HAS_LIBVLC 1)
+                    set(MOVIEBLAST_VLC_TARGET PkgConfig::LIBVLC_PC)
+                endif()
             endif()
         endif()
     endif()
@@ -165,6 +241,7 @@ endfunction()
 # -----------------------------------------------------------------------------
 add_library(movieblast_core STATIC
     src/core/BufferedVfsStream.cpp
+    src/core/LaunchHandoff.cpp
     src/core/SegmentSeekController.cpp
     src/core/PlayerConfig.cpp
     src/subtitles/CharsetConverter.cpp
@@ -184,6 +261,7 @@ movieblast_enable_warnings(movieblast_core)
 # -----------------------------------------------------------------------------
 set(MOVIEBLAST_MEDIA_SOURCES
     src/media/MediaEngine.cpp
+    src/media/AsyncMediaEngine.cpp
     src/media/MockMediaEngine.cpp
     src/media/ThumbnailService.cpp
 )
@@ -227,7 +305,9 @@ set(MOVIEBLAST_UI_SOURCES
     src/ui/BitmapFont.cpp
     src/ui/MovieBlastApp.cpp
 )
-if(APPLE)
+if(MOVIEBLAST_USE_TTF_SUBTITLES)
+    list(APPEND MOVIEBLAST_UI_SOURCES src/subtitles/SubtitleRendererTtf.cpp)
+elseif(APPLE)
     list(APPEND MOVIEBLAST_UI_SOURCES src/subtitles/SubtitleRendererMac.mm)
     set_source_files_properties(src/subtitles/SubtitleRendererMac.mm PROPERTIES
         COMPILE_FLAGS "-fobjc-arc"
@@ -246,6 +326,13 @@ target_link_libraries(movieblast_ui PUBLIC
     Kit2D::scene
     SDL3::SDL3
 )
+if(MOVIEBLAST_USE_TTF_SUBTITLES)
+    target_link_libraries(movieblast_ui PUBLIC Kit2D::text)
+    if(NOT ANDROID)
+        target_compile_definitions(movieblast_ui PRIVATE
+            MOVIEBLAST_SUBTITLE_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/NotoSans-Regular.ttf")
+    endif()
+endif()
 if(APPLE)
     find_library(MB_CORETEXT CoreText REQUIRED)
     find_library(MB_COREGRAPHICS CoreGraphics REQUIRED)
@@ -259,22 +346,42 @@ endif()
 movieblast_enable_warnings(movieblast_ui)
 
 # -----------------------------------------------------------------------------
-# Executable: movieblast
+# Executable / Android Shared Entry: movieblast (libmain.so on Android)
 # -----------------------------------------------------------------------------
-add_executable(movieblast app/main.cpp)
-target_link_libraries(movieblast PRIVATE movieblast_ui SDL3::SDL3)
-if(MOVIEBLAST_VLC_RPATH)
-    set_target_properties(movieblast PROPERTIES
-        BUILD_RPATH "${MOVIEBLAST_VLC_RPATH}"
-        INSTALL_RPATH "${MOVIEBLAST_VLC_RPATH}"
-    )
+if(ANDROID)
+    add_library(movieblast SHARED app/main.cpp)
+    set_target_properties(movieblast PROPERTIES OUTPUT_NAME main)
+    if(TARGET smb2)
+        # libvlc.so on Android exports an older internal libsmb2 ABI globally.
+        # Pull all of KitFS's static libsmb2 into libmain.so BEFORE libvlc.so and bind/hide
+        # static archive symbols so KitFS never calls into libvlc.so's incompatible smb2_* symbols!
+        target_link_libraries(movieblast PRIVATE
+            $<LINK_LIBRARY:WHOLE_ARCHIVE,smb2>
+            movieblast_ui
+            SDL3::SDL3
+            log
+            android
+        )
+    else()
+        target_link_libraries(movieblast PRIVATE movieblast_ui SDL3::SDL3 log android)
+    endif()
+    target_link_options(movieblast PRIVATE -Wl,-Bsymbolic -Wl,--exclude-libs,ALL)
+else()
+    add_executable(movieblast app/main.cpp)
+    target_link_libraries(movieblast PRIVATE movieblast_ui SDL3::SDL3)
+    if(MOVIEBLAST_VLC_RPATH)
+        set_target_properties(movieblast PROPERTIES
+            BUILD_RPATH "${MOVIEBLAST_VLC_RPATH}"
+            INSTALL_RPATH "${MOVIEBLAST_VLC_RPATH}"
+        )
+    endif()
 endif()
 movieblast_enable_warnings(movieblast)
 
 # -----------------------------------------------------------------------------
 # Tests
 # -----------------------------------------------------------------------------
-if(MOVIEBLAST_BUILD_TESTS)
+if(MOVIEBLAST_BUILD_TESTS AND NOT ANDROID)
     enable_testing()
 
     function(movieblast_add_test target source)
@@ -293,8 +400,19 @@ if(MOVIEBLAST_BUILD_TESTS)
     movieblast_add_test(movieblast_subtitle_tests tests/SubtitleTests.cpp)
     target_link_libraries(movieblast_subtitle_tests PRIVATE movieblast_core)
 
+    if(MOVIEBLAST_USE_TTF_SUBTITLES)
+        movieblast_add_test(movieblast_subtitle_render_tests tests/SubtitleRenderingTests.cpp)
+        target_link_libraries(movieblast_subtitle_render_tests PRIVATE movieblast_ui)
+        target_compile_definitions(movieblast_subtitle_render_tests PRIVATE
+            MOVIEBLAST_TEST_FONT="${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/NotoSans-Regular.ttf")
+    endif()
+
     movieblast_add_test(movieblast_vfs_config_tests tests/VfsAndConfigTests.cpp)
     target_link_libraries(movieblast_vfs_config_tests PRIVATE movieblast_media)
+
+    movieblast_add_test(movieblast_async_media_tests tests/AsyncMediaEngineTests.cpp)
+    target_link_libraries(movieblast_async_media_tests PRIVATE movieblast_media)
+    set_tests_properties(movieblast_async_media_tests PROPERTIES TIMEOUT 25)
 
     movieblast_add_test(movieblast_app_tests tests/AppIntegrationTests.cpp)
     target_link_libraries(movieblast_app_tests PRIVATE movieblast_ui)

@@ -5,6 +5,11 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
+
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 namespace movieblast::media {
 
@@ -16,7 +21,7 @@ void VlcMediaEngine::StreamOpaque::cancelAll() {
     }
 }
 
-VlcMediaEngine::VlcMediaEngine() {
+VlcMediaEngine::VlcMediaEngine(std::shared_ptr<VideoFrameBuffer> frames) : videoBuffer_(std::move(frames)) {
 #if defined(MOVIEBLAST_DEFAULT_VLC_PLUGINS_DIR)
     if (!std::getenv("VLC_PLUGIN_PATH")) {
         setenv("VLC_PLUGIN_PATH", MOVIEBLAST_DEFAULT_VLC_PLUGINS_DIR, 0);
@@ -31,11 +36,36 @@ VlcMediaEngine::VlcMediaEngine() {
         "--network-caching=1500",
         "--file-caching=600",
         "--avcodec-fast",
+#if defined(__ANDROID__)
+        // LibVLC's Android MediaCodec decoder outputs opaque GPU surfaces that vmem (RGBA callbacks)
+        // cannot read. Force FFmpeg/avcodec software decoding into RGBA and OpenSLES audio output.
+        "--codec=avcodec,all",
+        "--avcodec-hw=none",
+        "--no-mediacodec-dr",
+        "--avcodec-threads=4",
+        "--aout=opensles_android",
+#endif
     };
     vlc_ = libvlc_new(static_cast<int>(sizeof(args) / sizeof(args[0])), args);
     if (!vlc_) {
         lastError_ = "Failed to initialize LibVLC instance.";
+#if defined(__ANDROID__)
+        __android_log_print(ANDROID_LOG_ERROR, "MovieBlastVLC", "libvlc_new() returned NULL");
+#endif
     }
+#if defined(__ANDROID__)
+    else {
+        libvlc_log_set(
+            vlc_,
+            [](void*, int level, const libvlc_log_t*, const char* fmt, va_list ap) {
+                if (level < LIBVLC_WARNING) return;
+                const int prio = (level >= LIBVLC_ERROR) ? ANDROID_LOG_ERROR : ANDROID_LOG_WARN;
+                __android_log_vprint(prio, "MovieBlastVLC", fmt, ap);
+            },
+            nullptr
+        );
+    }
+#endif
 }
 
 VlcMediaEngine::~VlcMediaEngine() {
@@ -114,8 +144,22 @@ unsigned VlcMediaEngine::videoFormatSetupCb(
         return 0;
     }
     std::memcpy(chroma, "RGBA", 4);
-    const unsigned w = *width;
-    const unsigned h = *height;
+    unsigned w = *width;
+    unsigned h = *height;
+#if defined(__ANDROID__)
+    // Cap software-decoded RGBA surface to 1920x1080 on mobile to keep playback smooth & low-memory.
+    constexpr unsigned kMaxW = 1920u;
+    constexpr unsigned kMaxH = 1080u;
+    if (w > kMaxW || h > kMaxH) {
+        const double sx = static_cast<double>(kMaxW) / static_cast<double>(w);
+        const double sy = static_cast<double>(kMaxH) / static_cast<double>(h);
+        const double s = std::min(sx, sy);
+        w = std::max(2u, static_cast<unsigned>(w * s) & ~1u);
+        h = std::max(2u, static_cast<unsigned>(h * s) & ~1u);
+        *width = w;
+        *height = h;
+    }
+#endif
     *pitches = w * 4u;
     *lines = h;
 
@@ -151,7 +195,7 @@ void VlcMediaEngine::videoDisplayCb(void* opaque, void*) {
     auto* self = static_cast<VlcMediaEngine*>(opaque);
     std::lock_guard<std::mutex> lock(self->decodeMutex_);
     if (self->frameWidth_ > 0 && self->frameHeight_ > 0 && !self->decodeBuffer_.empty()) {
-        self->videoBuffer_.publish(self->frameWidth_, self->frameHeight_, self->decodeBuffer_.data());
+        self->videoBuffer_->publish(self->frameWidth_, self->frameHeight_, self->decodeBuffer_.data());
     }
 }
 
@@ -174,6 +218,8 @@ bool VlcMediaEngine::openResource(kitfs::Resource resource, std::string* errorOu
         return false;
     }
 
+    const std::string mediaName = resource.name();
+    const kitfs::Resource source = resource;
     // For local files, let LibVLC open the local path directly (zero overhead & full container hints).
     // For remote resources (SMB/SMBS, WebDAV/WebDAVS, FTP/FTPS), stream through KitFS callbacks!
     if (auto localPath = resource.uri().toLocalPath(); localPath.has_value()) {
@@ -208,6 +254,64 @@ bool VlcMediaEngine::openResource(kitfs::Resource resource, std::string* errorOu
         return false;
     }
 
+    applyMediaOptions(mediaName, streamOpaque_ != nullptr);
+    const bool started = startPlayerForCurrentMedia(errorOut);
+    sourceResource_ = source;
+    if (!started && playbackMode_ == core::PlaybackMode::Auto) {
+        const bool recovered = retryWithOtherReader();
+        if (recovered && errorOut) errorOut->clear();
+        return recovered;
+    }
+    return started;
+}
+
+bool VlcMediaEngine::openDirectUrl(const std::string& url, std::string* errorOut) {
+    close();
+
+    if (!vlc_) {
+        const std::string err = "LibVLC failed to initialize.";
+        if (errorOut) *errorOut = err;
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        lastError_ = err;
+        return false;
+    }
+
+    if (url.empty()) {
+        const std::string err = "Direct stream URL is empty.";
+        if (errorOut) *errorOut = err;
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        lastError_ = err;
+        return false;
+    }
+
+    media_ = libvlc_media_new_location(vlc_, url.c_str());
+    if (!media_) {
+        const std::string err = "LibVLC could not create URL media handle.";
+        if (errorOut) *errorOut = err;
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        lastError_ = err;
+        return false;
+    }
+
+    applyMediaOptions(url, true);
+    const bool started = startPlayerForCurrentMedia(errorOut);
+    sourceUrl_ = url;
+    if (!started && playbackMode_ == core::PlaybackMode::Auto) {
+        const bool recovered = retryWithOtherReader();
+        if (recovered && errorOut) errorOut->clear();
+        return recovered;
+    }
+    return started;
+}
+
+void VlcMediaEngine::applyMediaOptions(std::string_view name, bool remote) {
+    usingFfmpegDemux_ = shouldUseFfmpegDemux(playbackMode_, name, remote);
+    if (usingFfmpegDemux_) {
+        libvlc_media_add_option(media_, ":demux=avformat");
+    }
+}
+
+bool VlcMediaEngine::startPlayerForCurrentMedia(std::string* errorOut) {
     player_ = libvlc_media_player_new_from_media(media_);
     if (!player_) {
         libvlc_media_release(media_);
@@ -248,6 +352,15 @@ bool VlcMediaEngine::openResource(kitfs::Resource resource, std::string* errorOu
 }
 
 void VlcMediaEngine::close() {
+    pendingSeekMs_.reset();
+    sourceResource_ = {};
+    sourceUrl_.clear();
+    playbackNotice_.clear();
+    fallbackAttempted_ = false;
+    playbackErrorReported_ = false;
+    pauseRequested_ = false;
+    pauseWhenReady_ = false;
+    lastGoodPositionMs_ = 0;
     if (streamOpaque_) {
         streamOpaque_->cancelAll();
     }
@@ -261,10 +374,12 @@ void VlcMediaEngine::close() {
         media_ = nullptr;
     }
     streamOpaque_.reset();
-    videoBuffer_.clear();
+    videoBuffer_->clear();
 }
 
 void VlcMediaEngine::play() {
+    pauseRequested_ = false;
+    pauseWhenReady_ = false;
     if (player_) {
         libvlc_media_player_set_pause(player_, 0);
         if (libvlc_media_player_get_state(player_) == libvlc_Ended) {
@@ -275,6 +390,7 @@ void VlcMediaEngine::play() {
 }
 
 void VlcMediaEngine::pause() {
+    pauseRequested_ = true;
     if (player_) {
         libvlc_media_player_set_pause(player_, 1);
     }
@@ -297,7 +413,77 @@ void VlcMediaEngine::seekToMs(std::int64_t timeMs) {
     if (st == libvlc_Ended || st == libvlc_Stopped) {
         libvlc_media_player_play(player_);
     }
-    libvlc_media_player_set_time(player_, static_cast<libvlc_time_t>(timeMs));
+    // Opening is asynchronous. Resume and mode-switch seeks must wait for the input
+    // thread to finish probing instead of silently disappearing during open().
+    pendingSeekMs_ = timeMs;
+    update();
+}
+
+void VlcMediaEngine::update() {
+    if (!player_) return;
+    if (inputFailed()) {
+        if (playbackMode_ == core::PlaybackMode::Auto && !fallbackAttempted_) {
+            retryWithOtherReader();
+        } else if (!playbackErrorReported_) {
+            playbackErrorReported_ = true;
+            std::lock_guard<std::mutex> lock(stateMutex_);
+            lastError_ = fallbackAttempted_ ? "Neither VLC nor FFmpeg could play this file."
+                                         : "The selected playback reader could not play this file.";
+            playbackNotice_ = "PLAYBACK ERROR: " + lastError_;
+        }
+        return;
+    }
+    const auto current = currentTimeMs();
+    if (current > 0) lastGoodPositionMs_ = current;
+    const auto st = libvlc_media_player_get_state(player_);
+    if (st != libvlc_Playing && st != libvlc_Paused) return;
+    if (pendingSeekMs_ && libvlc_media_player_is_seekable(player_)) {
+        const auto duration = durationMs();
+        const auto target = duration > 0 ? std::min(*pendingSeekMs_, duration - 1) : *pendingSeekMs_;
+        pendingSeekMs_.reset();
+        libvlc_media_player_set_time(player_, static_cast<libvlc_time_t>(target));
+    }
+    if (pauseWhenReady_) {
+        libvlc_media_player_set_pause(player_, 1);
+        pauseWhenReady_ = false;
+    }
+}
+
+bool VlcMediaEngine::inputFailed() const {
+    if (!player_) return false;
+    const auto st = libvlc_media_player_get_state(player_);
+    if (st == libvlc_Error) return true;
+    // VLC 3 may report Ended rather than Error when no demuxer can open an input.
+    // A normal end of a playable file must never trigger an automatic restart.
+    return st == libvlc_Ended && lastGoodPositionMs_ == 0 && currentTimeMs() == 0 && durationMs() == 0;
+}
+
+bool VlcMediaEngine::retryWithOtherReader() {
+    // Keep copies: openResource/openDirectUrl release the failed player and reset state.
+    const auto source = sourceResource_;
+    const auto url = sourceUrl_;
+    if (!source.valid() && url.empty()) return false;
+    const bool useFfmpeg = !usingFfmpegDemux_;
+    const auto position = pendingSeekMs_.value_or(lastGoodPositionMs_);
+    const bool paused = pauseRequested_;
+    playbackMode_ = useFfmpeg ? core::PlaybackMode::Ffmpeg : core::PlaybackMode::Vlc;
+    std::string error;
+    const bool opened = source.valid() ? openResource(source, &error) : openDirectUrl(url, &error);
+    playbackMode_ = core::PlaybackMode::Auto;
+    fallbackAttempted_ = true; // At most one retry per open; never alternate forever.
+    playbackNotice_ = opened
+        ? std::string("RETRYING WITH ") + (useFfmpeg ? "FFmpeg" : "VLC")
+        : "PLAYBACK FAILED: " + error;
+    if (opened) {
+        if (position > 0) pendingSeekMs_ = position;
+        pauseRequested_ = paused;
+        pauseWhenReady_ = paused;
+    }
+    return opened;
+}
+
+std::string VlcMediaEngine::takePlaybackNotice() {
+    return std::exchange(playbackNotice_, {});
 }
 
 void VlcMediaEngine::setVolume(int percent0to100) {
@@ -313,6 +499,7 @@ int VlcMediaEngine::volume() const {
 
 PlaybackState VlcMediaEngine::state() const {
     if (!player_) return PlaybackState::Idle;
+    if (inputFailed()) return PlaybackState::Error;
     switch (libvlc_media_player_get_state(player_)) {
     case libvlc_Opening:
     case libvlc_Buffering:

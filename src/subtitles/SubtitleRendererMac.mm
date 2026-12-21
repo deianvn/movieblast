@@ -10,6 +10,7 @@
 #include <vector>
 
 namespace movieblast::subtitles {
+void shutdownSubtitleRenderer() {}
 namespace {
 
 std::vector<std::string> splitLines(std::string_view text) {

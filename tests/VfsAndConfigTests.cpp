@@ -3,6 +3,7 @@
 #include "core/BufferedVfsStream.hpp"
 #include "core/PlayerConfig.hpp"
 #include "media/ThumbnailService.hpp"
+#include "media/MediaEngine.hpp"
 #if MOVIEBLAST_HAS_LIBVLC
 #include "media/VlcMediaEngine.hpp"
 #endif
@@ -93,6 +94,10 @@ void testPlayerConfigPersistenceAndThumbService() {
     std::filesystem::remove_all(root);
 
     PlayerConfig cfg(root);
+    MB_REQUIRE(cfg.remoteSeekMode() == RemoteSeekMode::Cec, "New configurations default to CEC");
+    cfg.setRemoteSeekMode(RemoteSeekMode::Normal);
+    MB_REQUIRE(cfg.load() && cfg.remoteSeekMode() == RemoteSeekMode::Cec,
+               "Loading without a configuration restores the CEC default");
     MB_REQUIRE(
         cfg.upsertMount({
             "smb1", "Living Room SMB", "smb://u:p@192.168.1.50/Movies", false, std::nullopt, false,
@@ -108,6 +113,7 @@ void testPlayerConfigPersistenceAndThumbService() {
     );
     cfg.setDefaultSubtitleEncoding("cp1253");
     cfg.setDefaultFilenameEncoding("cp1251");
+    cfg.setRemoteSeekMode(RemoteSeekMode::Cec);
     cfg.setResumePositionMs("smb://192.168.1.50/Movies/Dune.mkv", 1840000);
 
     MovieMediaPrefs dunePrefs;
@@ -116,6 +122,7 @@ void testPlayerConfigPersistenceAndThumbService() {
     dunePrefs.subtitleKind = SavedSubtitleKind::External;
     dunePrefs.externalSubtitleUri = "smb://192.168.1.50/Movies/Dune.el.srt";
     dunePrefs.subtitleEncoding = "cp1253";
+    dunePrefs.playbackMode = PlaybackMode::Ffmpeg;
     cfg.setMoviePrefs("smb://192.168.1.50/Movies/Dune.mkv", dunePrefs);
 
     MovieMediaPrefs alienPrefs;
@@ -144,6 +151,7 @@ void testPlayerConfigPersistenceAndThumbService() {
     );
     MB_REQUIRE(reloaded.defaultSubtitleEncoding() == "cp1253", "CP1253 default encoding persisted");
     MB_REQUIRE(reloaded.defaultFilenameEncoding() == "cp1251", "CP1251 default filename encoding persisted");
+    MB_REQUIRE(reloaded.remoteSeekMode() == RemoteSeekMode::Cec, "Remote seeking mode persisted");
     MB_REQUIRE(
         reloaded.resumePositionMs("smb://192.168.1.50/Movies/Dune.mkv").value() == 1840000,
         "Resume position persisted"
@@ -155,10 +163,12 @@ void testPlayerConfigPersistenceAndThumbService() {
     MB_REQUIRE(gotDune->subtitleKind == SavedSubtitleKind::External, "Dune external sub kind persisted");
     MB_REQUIRE(gotDune->externalSubtitleUri == "smb://192.168.1.50/Movies/Dune.el.srt", "Dune ext sub URI persisted");
     MB_REQUIRE(gotDune->subtitleEncoding == std::optional<std::string>("cp1253"), "Dune sub encoding persisted");
+    MB_REQUIRE(gotDune->playbackMode == PlaybackMode::Ffmpeg, "Per-movie playback mode persisted");
 
     const auto gotAlien = reloaded.moviePrefs("smb://192.168.1.50/Movies/Alien.mkv");
     MB_REQUIRE(gotAlien.has_value(), "Alien per-movie prefs persisted independently");
     MB_REQUIRE(gotAlien->audioTrackId == 1, "Alien audio track independent of Dune");
+    MB_REQUIRE(!gotAlien->playbackMode.has_value(), "Other movie retains automatic playback selection");
     MB_REQUIRE(gotAlien->showSubtitles == true, "Alien showSubtitles=true independent of Dune");
     MB_REQUIRE(gotAlien->subtitleKind == SavedSubtitleKind::Embedded && gotAlien->embeddedSubtitleTrackId == 3,
                "Alien embedded subtitle track persisted");
@@ -213,13 +223,66 @@ void testLibVlcEngineInitialization() {
     MB_REQUIRE(vlc.lastError().empty(), "No LibVLC initialization errors");
     MB_REQUIRE(vlc.state() == PlaybackState::Idle, "Fresh LibVLC engine starts Idle");
 }
+
+void testAutomaticReaderFallbackStopsAfterOneRetry() {
+    const auto root = std::filesystem::temp_directory_path() / "movieblast_reader_fallback_test";
+    std::filesystem::create_directories(root);
+    kitfs::FileSystem fs;
+    auto invalidVideo = fs.localResource(root / "broken.mkv");
+    MB_REQUIRE(invalidVideo.writeText("This deliberately is not a video container.").ok(), "Write invalid media");
+    VlcMediaEngine engine;
+    MB_REQUIRE(engine.openResource(invalidVideo), "VLC accepts asynchronous open");
+    bool retried = false;
+    bool finished = false;
+    for (int i = 0; i < 250; ++i) {
+        engine.update();
+        const auto notice = engine.takePlaybackNotice();
+        if (notice.find("RETRYING WITH FFmpeg") != std::string::npos) retried = true;
+        if (retried && engine.state() == PlaybackState::Error) { finished = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    MB_REQUIRE(retried && finished, "Auto retries VLC failure with FFmpeg then reports failure");
+    MB_REQUIRE(engine.playbackModeDescription() == "VLC + FFmpeg", "Fallback used FFmpeg");
+    for (int i = 0; i < 8; ++i) {
+        engine.update();
+        MB_REQUIRE(engine.takePlaybackNotice().find("RETRYING") == std::string::npos,
+                   "Both failing readers do not start an endless retry loop");
+    }
+    engine.setPlaybackMode(PlaybackMode::Vlc);
+    MB_REQUIRE(engine.openResource(invalidVideo), "Open explicit VLC mode");
+    for (int i = 0; i < 100 && engine.state() != PlaybackState::Error; ++i) {
+        engine.update();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    engine.update();
+    MB_REQUIRE(engine.playbackModeDescription() == "VLC", "Explicit mode disables automatic fallback");
+    engine.close();
+    std::filesystem::remove_all(root);
+}
 #endif
 
+void testTransportStreamPlaybackSelection() {
+    MB_REQUIRE(shouldUseFfmpegDemux(PlaybackMode::Auto, "smb://nas/Movies/Sonic.TS", true),
+               "Remote TS uses a reader that supports callback-based duration and seeking");
+    MB_REQUIRE(shouldUseFfmpegDemux(PlaybackMode::Auto, "https://server/Movie.m2ts?token=example", true),
+               "Transport-stream extension detection handles URL queries");
+    MB_REQUIRE(!shouldUseFfmpegDemux(PlaybackMode::Auto, "/Movies/Movie.ts", false),
+               "Local VLC input keeps its working native TS reader");
+    MB_REQUIRE(!shouldUseFfmpegDemux(PlaybackMode::Auto, "smb://nas/Movies/Movie.mkv", true),
+               "Other containers keep their existing reader");
+    MB_REQUIRE(!shouldUseFfmpegDemux(PlaybackMode::Vlc, "Movie.ts", true),
+               "An explicit VLC choice overrides automatic selection");
+    MB_REQUIRE(shouldUseFfmpegDemux(PlaybackMode::Ffmpeg, "Movie.mkv", false),
+               "FFmpeg can also be chosen for another container");
+}
+
 void runAll() {
+    testTransportStreamPlaybackSelection();
     testBufferedVfsStreamReadAheadSeekAndCancel();
     testPlayerConfigPersistenceAndThumbService();
 #if MOVIEBLAST_HAS_LIBVLC
     testLibVlcEngineInitialization();
+    testAutomaticReaderFallbackStopsAfterOneRetry();
 #endif
 }
 

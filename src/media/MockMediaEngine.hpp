@@ -18,6 +18,7 @@ public:
     ~MockMediaEngine() override = default;
 
     bool openResource(kitfs::Resource resource, std::string* errorOut = nullptr) override;
+    bool openDirectUrl(const std::string& url, std::string* errorOut = nullptr) override;
     void close() override;
 
     void play() override;

@@ -1,5 +1,6 @@
 #include "ui/MovieBlastApp.hpp"
 #include "media/MockMediaEngine.hpp"
+#include "media/AsyncMediaEngine.hpp"
 #if MOVIEBLAST_HAS_LIBVLC
 #include "media/VlcMediaEngine.hpp"
 #endif
@@ -12,6 +13,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <ctime>
 
@@ -20,6 +22,23 @@ namespace {
 
 constexpr int kUiWidth = 1280;
 constexpr int kUiHeight = 720;
+constexpr int kPhoneWidth = 480;
+constexpr int kPhoneHeight = 860;
+constexpr int kSettingsRows = 7;
+
+int settingsRowPitch(int height) {
+    return std::clamp((height - 144) / kSettingsRows, 40, 52);
+}
+
+kitfs::ui::TouchPhase toKitfsTouchPhase(platform::TouchEventPhase p) noexcept {
+    switch (p) {
+    case platform::TouchEventPhase::Down: return kitfs::ui::TouchPhase::Down;
+    case platform::TouchEventPhase::Move: return kitfs::ui::TouchPhase::Move;
+    case platform::TouchEventPhase::Up: return kitfs::ui::TouchPhase::Up;
+    case platform::TouchEventPhase::Cancel: return kitfs::ui::TouchPhase::Cancel;
+    }
+    return kitfs::ui::TouchPhase::Cancel;
+}
 
 struct SourceProtoSpec {
     const char* scheme;
@@ -147,24 +166,121 @@ kitfs::ui::BrowserController* MovieBlastApp::browserController() noexcept {
     return browserView_ ? &browserView_->controller() : nullptr;
 }
 
+bool MovieBlastApp::isPhoneLayout() const noexcept {
+    return browserView_ ? browserView_->isPhoneLayout() : false;
+}
+
+void MovieBlastApp::setLayoutPreference(core::LayoutPreference pref) {
+    layoutPref_ = pref;
+    applyEffectiveLayoutMode();
+    if (config_) {
+        config_->setLayoutPreference(pref);
+        config_->save();
+    }
+    statusBanner_ = "LAYOUT: " + std::string(core::layoutPreferenceDisplayName(pref));
+    statusBannerTimer_ = 2.6f;
+}
+
+void MovieBlastApp::applyEffectiveLayoutMode() {
+    if (!browserView_) return;
+    switch (layoutPref_) {
+    case core::LayoutPreference::Tv:
+        browserView_->setLayoutMode(kitfs::ui::LayoutMode::Tv);
+        break;
+    case core::LayoutPreference::Phone:
+        browserView_->setLayoutMode(kitfs::ui::LayoutMode::Phone);
+        break;
+    case core::LayoutPreference::Auto:
+        if (detectedFormFactor_ == platform::DeviceFormFactor::Tv) {
+            browserView_->setLayoutMode(kitfs::ui::LayoutMode::Tv);
+        } else if (detectedFormFactor_ == platform::DeviceFormFactor::Phone) {
+            browserView_->setLayoutMode(kitfs::ui::LayoutMode::Phone);
+        } else {
+            browserView_->setLayoutMode(kitfs::ui::LayoutMode::Auto);
+        }
+        break;
+    }
+}
+
+kit2d::Point MovieBlastApp::computeLogicalUiSize() const {
+    const auto win = platform_.windowSize();
+    const int outW = win.x > 0 ? win.x : kUiWidth;
+    const int outH = win.y > 0 ? win.y : kUiHeight;
+
+    const bool usePhoneLogical = (layoutPref_ == core::LayoutPreference::Phone) ||
+        (layoutPref_ == core::LayoutPreference::Auto &&
+         (detectedFormFactor_ == platform::DeviceFormFactor::Phone ||
+          outH > outW || outW < 820));
+
+    if (!usePhoneLogical) {
+        return { kUiWidth, kUiHeight };
+    }
+
+    if (outH >= outW) {
+        const float aspect = static_cast<float>(outH) / static_cast<float>(std::max(1, outW));
+        const int h = std::clamp(static_cast<int>(std::lround(480.0f * aspect)), 640, 1080);
+        return { kPhoneWidth, h };
+    }
+    const float aspect = static_cast<float>(outW) / static_cast<float>(std::max(1, outH));
+    const int w = std::clamp(static_cast<int>(std::lround(480.0f * aspect)), 640, 800);
+    return { w, 480 };
+}
+
 bool MovieBlastApp::initialize(const LaunchOptions& options, std::string* errorOut) {
     options_ = options;
-
-    platform::PlatformConfig pcfg;
-    pcfg.windowTitle = "MovieBlast";
-    pcfg.width = kUiWidth;
-    pcfg.height = kUiHeight;
-    pcfg.fullscreen = options.fullscreen;
-    pcfg.hidden = options.hidden;
-    if (!platform_.initialize(pcfg, errorOut)) {
-        return false;
-    }
+    detectedFormFactor_ = platform::detectPlatformFormFactor();
 
     const auto dataDir = options.dataDirOverride.empty()
         ? resolveDefaultDataDir()
         : options.dataDirOverride;
+#if defined(__ANDROID__)
+    {
+        std::error_code ec;
+        const auto tmpDir = dataDir / "tmp";
+        std::filesystem::create_directories(tmpDir, ec);
+        if (!ec) {
+            setenv("TMPDIR", tmpDir.c_str(), 1);
+        }
+        std::filesystem::create_directories(dataDir, ec);
+        if (!ec) {
+            setenv("HOME", dataDir.c_str(), 1);
+            setenv("VLC_DATA_PATH", dataDir.c_str(), 1);
+        }
+    }
+#endif
     config_ = std::make_unique<core::PlayerConfig>(dataDir);
     config_->load();
+
+    layoutPref_ = options.layoutOverride.value_or(config_->layoutPreference());
+    const bool startAsPhone = (layoutPref_ == core::LayoutPreference::Phone) ||
+        (layoutPref_ == core::LayoutPreference::Auto &&
+         detectedFormFactor_ == platform::DeviceFormFactor::Phone);
+
+    platform::PlatformConfig pcfg;
+    pcfg.windowTitle = "MovieBlast";
+    pcfg.width = options.windowWidthOverride > 0
+        ? options.windowWidthOverride
+        : (startAsPhone ? kPhoneWidth : kUiWidth);
+    pcfg.height = options.windowHeightOverride > 0
+        ? options.windowHeightOverride
+        : (startAsPhone ? kPhoneHeight : kUiHeight);
+    pcfg.fullscreen = options.fullscreen ||
+        detectedFormFactor_ == platform::DeviceFormFactor::Tv;
+    pcfg.hidden = options.hidden;
+    if (!platform_.initialize(pcfg, errorOut)) {
+        return false;
+    }
+    platform_.setRemoteSeekMode(config_->remoteSeekMode());
+
+    logicalW_ = pcfg.width;
+    logicalH_ = pcfg.height;
+    uiViewport_ = kit2d::Viewport {
+        static_cast<float>(logicalW_),
+        static_cast<float>(logicalH_),
+        kit2d::Viewport::Fit
+    };
+    uiViewport_.update(logicalW_, logicalH_);
+
     (void)fileSystem_.credentials().enablePersistence(config_->credentialsVaultPath());
     (void)fileSystem_.favourites().enablePersistence(config_->favouritesPath());
 
@@ -184,41 +300,43 @@ bool MovieBlastApp::initialize(const LaunchOptions& options, std::string* errorO
 
     browserView_ = std::make_unique<kitfs::ui::BrowserView>(fileSystem_, makeCinemaTheme());
     browserView_->prepare();
+    applyEffectiveLayoutMode();
     browserView_->controller().setHeaderTitle("MOVIEBLAST");
     browserView_->controller().setAddSourceLabel("Add SMB / WebDAVS / FTP / Local Source");
     browserView_->controller().setAutoDiscoveryEnabled(true);
     browserView_->controller().setAsyncOperationsEnabled(!options.hidden);
-    browserView_->controller().setCallbacks({
-        .onOpenFile = [this](kitfs::Resource resource) {
-            handleBrowserFileOpened(std::move(resource));
-        },
-        .onRequestAddSource = [this]() {
-            openAddSourceModal();
-        },
-        .onDiscoveredServerOpened = [this](const kitfs::DiscoveredServer& srv) {
-            statusBanner_ = "CONNECTED TO LAN SERVER: " + srv.name;
-            statusBannerTimer_ = 2.5f;
-        },
-        .onRequestClose = [this]() {
-            if (browserMode_ == BrowserModeKind::PickSubtitle && activeVideo_.valid()) {
-                browserMode_ = BrowserModeKind::PickVideo;
-                screen_ = AppScreen::Player;
-            } else {
-                running_ = false;
-            }
-        },
-        .onCopyPathToClipboard = [](const std::string& path) -> bool {
-            return SDL_SetClipboardText(path.c_str());
+    kitfs::ui::BrowserCallbacks callbacks;
+    callbacks.onOpenFile = [this](kitfs::Resource resource) {
+        handleBrowserFileOpened(std::move(resource));
+    };
+    callbacks.onRequestAddSource = [this]() {
+        openAddSourceModal();
+    };
+    callbacks.onDiscoveredServerOpened = [this](const kitfs::DiscoveredServer& srv) {
+        statusBanner_ = "CONNECTED TO LAN SERVER: " + srv.name;
+        statusBannerTimer_ = 2.5f;
+    };
+    callbacks.onRequestClose = [this]() {
+        if (browserMode_ == BrowserModeKind::PickSubtitle && activeVideo_.valid()) {
+            browserMode_ = BrowserModeKind::PickVideo;
+            screen_ = AppScreen::Player;
+        } else {
+            running_ = false;
         }
-    });
+    };
+    callbacks.onCopyPathToClipboard = [](const std::string& path) -> bool {
+        return SDL_SetClipboardText(path.c_str());
+    };
+    browserView_->controller().setCallbacks(std::move(callbacks));
+    configureBrowserActions();
     browserView_->controller().openSourcesRoot();
 
+    if (options.mediaEngineFactory) engine_ = options.mediaEngineFactory();
 #if MOVIEBLAST_HAS_LIBVLC
-    if (!options.useMockEngine) {
-        auto vlc = std::make_unique<media::VlcMediaEngine>();
-        if (vlc->isInitialized()) {
-            engine_ = std::move(vlc);
-        }
+    if (!engine_ && !options.useMockEngine) {
+        engine_ = std::make_unique<media::AsyncMediaEngine>([](auto frames) {
+            return std::make_unique<media::VlcMediaEngine>(std::move(frames));
+        });
     }
 #endif
     if (!engine_) {
@@ -232,7 +350,21 @@ bool MovieBlastApp::initialize(const LaunchOptions& options, std::string* errorO
 
     screen_ = AppScreen::Browser;
 
-    if (!options.initialMediaUriOrPath.empty()) {
+    bool handledInitialLaunch = false;
+    if (!options.handoffFilePath.empty()) {
+        std::string handoffErr;
+        if (auto handoff = core::readHandoffFile(options.handoffFilePath, /*deleteAfterRead=*/true, &handoffErr);
+            handoff.has_value()) {
+            handledInitialLaunch = true;
+            (void)applyLaunchHandoff(*handoff);
+        } else {
+            statusBanner_ = "HANDOFF ERROR: " + handoffErr;
+            statusBannerTimer_ = 4.0f;
+        }
+    }
+    // On Android, pending intent handoffs are polled in run() after SDL renders the initial frame,
+    // preventing a black screen while connecting to SMB/remote servers.
+    if (!handledInitialLaunch && !options.initialMediaUriOrPath.empty()) {
         auto res = fileSystem_.resolve(options.initialMediaUriOrPath);
         if (res.ok()) {
             if (openVideoResource(*res) && !options.initialSubtitleUriOrPath.empty()) {
@@ -281,21 +413,26 @@ void MovieBlastApp::configureDefaultMounts() {
     }
 
     std::error_code ec;
-    if (const char* home = std::getenv("HOME"); home && home[0] != '\0' &&
-        std::filesystem::exists(home, ec)) {
+    auto addLocal = [&](const char* id, const char* label, const std::filesystem::path& p, bool force = false) {
+        if (!force && !std::filesystem::exists(p, ec)) return;
         kitfs::MountConfig m;
-        m.id = "local_home";
-        m.label = "Home Folder";
-        m.rootUri = kitfs::Uri::fromLocalPath(home).toString(false);
+        m.id = id;
+        m.label = label;
+        m.rootUri = kitfs::Uri::fromLocalPath(p).toString(false);
         (void)fileSystem_.addMount(std::move(m));
+    };
+
+#if defined(__ANDROID__)
+    addLocal("shared_storage", "Phone Storage", "/storage/emulated/0", true);
+    addLocal("android_movies", "Movies", "/storage/emulated/0/Movies");
+    addLocal("android_downloads", "Downloads", "/storage/emulated/0/Download");
+    addLocal("android_dcim", "Camera & Videos (DCIM)", "/storage/emulated/0/DCIM");
+#else
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        addLocal("local_home", "Home Folder", home);
     }
-    {
-        kitfs::MountConfig m;
-        m.id = "local_root";
-        m.label = "Local Disk (/)";
-        m.rootUri = kitfs::Uri::fromLocalPath("/").toString(false);
-        (void)fileSystem_.addMount(std::move(m));
-    }
+    addLocal("local_root", "Local Disk (/)", "/");
+#endif
 }
 
 bool MovieBlastApp::isTextEntryActive() const noexcept {
@@ -333,13 +470,33 @@ int MovieBlastApp::run() {
         );
         last = now;
 
-        const auto events = platform_.pollEvents(isTextEntryActive());
+        const bool simTouch = isPhoneLayout() && !(screen_ == AppScreen::Browser && addSourceModal_.open);
+        const auto events = platform_.pollEvents(isTextEntryActive(), simTouch);
         if (events.quitRequested) {
             running_ = false;
             break;
         }
         if (events.focusLost) {
             seekGate_.releaseAll();
+            playerTouch_ = {};
+            pendingTapTimer_ = 0.0f;
+            pendingTapZone_ = 0;
+        }
+        if (events.enteredBackground) {
+            isBackgrounded_ = true;
+        }
+        if (events.enteredForeground) {
+            isBackgrounded_ = false;
+        }
+        if (auto pendingHandoff = platform_.pollPendingHandoff(); pendingHandoff.has_value()) {
+            (void)applyLaunchHandoff(*pendingHandoff);
+        }
+        if (events.renderReset && browserView_) {
+            try {
+                browserView_->rebuildGraphics();
+            } catch (const std::exception& ex) {
+                SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Atlas rebuild error: %s", ex.what());
+            }
         }
         if (events.anyActivity && screen_ == AppScreen::Player) {
             hudVisibleTimer_ = 3.2f;
@@ -349,26 +506,13 @@ int MovieBlastApp::run() {
             if (addSourceModal_.open) {
                 for (char ch : events.typedChars) dispatchTextChar(ch);
                 if (events.backspacePressed) dispatchBackspace();
-                for (const auto& ptr : events.pointerEvents) handleAddSourcePointer(ptr);
+                for (const auto& t : events.touchEvents) dispatchTouch(t.phase, t.x, t.y);
+                for (const auto& ptr : events.pointerEvents) dispatchPointer(ptr);
             } else if (browserView_) {
                 for (char ch : events.typedChars) browserView_->controller().handleTextInput(ch);
                 if (events.backspacePressed) browserView_->controller().handleTextBackspace();
-                for (const auto& t : events.touchEvents) {
-                    kitfs::ui::TouchPhase phase = kitfs::ui::TouchPhase::Down;
-                    switch (t.phase) {
-                    case platform::TouchEventPhase::Down: phase = kitfs::ui::TouchPhase::Down; break;
-                    case platform::TouchEventPhase::Move: phase = kitfs::ui::TouchPhase::Move; break;
-                    case platform::TouchEventPhase::Up: phase = kitfs::ui::TouchPhase::Up; break;
-                    case platform::TouchEventPhase::Cancel: phase = kitfs::ui::TouchPhase::Cancel; break;
-                    }
-                    browserView_->handleTouchInput(phase, t.x, t.y, &uiViewport_);
-                }
-                for (const auto& ptr : events.pointerEvents) {
-                    if (handleBrowserEncodingPillClick(ptr)) continue;
-                    browserView_->handlePointerInput(
-                        ptr.x, ptr.y, ptr.leftClick, ptr.rightClick, ptr.scrollY, &uiViewport_
-                    );
-                }
+                for (const auto& t : events.touchEvents) dispatchTouch(t.phase, t.x, t.y);
+                for (const auto& ptr : events.pointerEvents) dispatchPointer(ptr);
             }
             for (const auto cmd : events.commands) {
                 dispatchCommand(cmd);
@@ -377,7 +521,7 @@ int MovieBlastApp::run() {
             // Player screen: route physical seek edges through zero-overshoot SeekRepeatGate!
             if (overlay_ == PlayerOverlay::None) {
                 for (const auto& edge : events.seekEdges) {
-                    dispatchSeekEdge(edge.direction, edge.pressed);
+                    dispatchSeekEdge(edge.direction, edge.pressed, edge.discrete);
                 }
             }
             for (const auto cmd : events.commands) {
@@ -389,13 +533,24 @@ int MovieBlastApp::run() {
                 }
                 dispatchCommand(cmd);
             }
+            for (const auto& t : events.touchEvents) {
+                dispatchTouch(t.phase, t.x, t.y);
+            }
             for (const auto& ptr : events.pointerEvents) {
-                handlePlayerPointer(ptr);
+                dispatchPointer(ptr);
             }
         }
 
+        if (browserView_) browserView_->controller().setNavigationHeld(
+            screen_ == AppScreen::Browser && !addSourceModal_.open ? events.verticalNavigation : 0);
         tickFrame(dt);
-        renderFrame();
+        if (!isBackgrounded_) {
+            try {
+                renderFrame();
+            } catch (const std::exception& ex) {
+                SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Render error: %s", ex.what());
+            }
+        }
 
         ++frames;
         if (options_.headlessFrames > 0 && frames >= options_.headlessFrames) {
@@ -411,17 +566,19 @@ int MovieBlastApp::run() {
 
 void MovieBlastApp::shutdown() {
     seekGate_.releaseAll();
+    pendingTapTimer_ = 0.0f;
+    pendingTapZone_ = 0;
     if (thumbnails_) {
         thumbnails_->stop();
     }
     if (engine_) {
-        if (activeVideo_.valid()) {
+        if (!activeMediaKey_.empty()) {
             const std::int64_t pos = engine_->currentTimeMs();
             const std::int64_t dur = engine_->durationMs();
             if (dur > 0 && pos > 10000 && pos < dur - 15000) {
-                config_->setResumePositionMs(activeVideo_.uriString(), pos);
+                config_->setResumePositionMs(activeMediaKey_, pos);
             } else if (dur > 0 && pos >= dur - 15000) {
-                config_->clearResumePosition(activeVideo_.uriString());
+                config_->clearResumePosition(activeMediaKey_);
             }
         }
         engine_->close();
@@ -430,7 +587,12 @@ void MovieBlastApp::shutdown() {
         config_->save();
     }
     browserView_.reset();
+    // Joining workers is reserved for final shutdown. They must release their
+    // Resource handles before the filesystem and its connections are destroyed.
+    thumbnails_.reset();
+    engine_.reset();
     fileSystem_.disconnectAll();
+    subtitles::shutdownSubtitleRenderer();
     platform_.shutdown();
     running_ = false;
 }
@@ -442,6 +604,12 @@ void MovieBlastApp::tickFrame(float dtSeconds) {
             statusBanner_.clear();
         }
     }
+    if (seekTapRippleTimer_ > 0.0f) {
+        seekTapRippleTimer_ = std::max(0.0f, seekTapRippleTimer_ - dtSeconds);
+        if (seekTapRippleTimer_ <= 0.0f) {
+            seekTapRippleDir_ = 0;
+        }
+    }
 
     if (screen_ == AppScreen::Browser) {
         if (browserView_) {
@@ -450,8 +618,37 @@ void MovieBlastApp::tickFrame(float dtSeconds) {
         return;
     }
 
+    // Long-press on Left/Right side of phone during playback engages accelerating hold-seek!
+    if (overlay_ == PlayerOverlay::None && playerTouch_.active &&
+        !playerTouch_.draggingTimeline && !playerTouch_.draggingOverlay &&
+        !playerTouch_.holdSeekActive && playerTouch_.holdSeekDir != 0 && dtSeconds > 0.0f) {
+        playerTouch_.holdSeconds += dtSeconds;
+        if (playerTouch_.holdSeconds >= 0.28f) {
+            pendingTapTimer_ = 0.0f;
+            pendingTapZone_ = 0;
+            playerTouch_.holdSeekActive = true;
+            dispatchSeekEdge(playerTouch_.holdSeekDir, true);
+            seekTapRippleDir_ = playerTouch_.holdSeekDir;
+            seekTapRippleTimer_ = 0.75f;
+        }
+    }
+
+    // Resolve single tap on Left/Right side as Pause/Resume if no second tap arrives in time.
+    if (overlay_ == PlayerOverlay::None && pendingTapTimer_ > 0.0f) {
+        if (playerTouch_.holdSeekActive || seek_.isScrubbing()) {
+            pendingTapTimer_ = 0.0f;
+            pendingTapZone_ = 0;
+        } else {
+            pendingTapTimer_ = std::max(0.0f, pendingTapTimer_ - dtSeconds);
+            if (pendingTapTimer_ <= 0.0f) {
+                pendingTapZone_ = 0;
+                handlePlayerCommand(platform::UiCommand::Confirm);
+            }
+        }
+    }
+
     // Player frame update
-    if (overlay_ == PlayerOverlay::None) {
+    if (overlay_ == PlayerOverlay::None && !cecScrubbing_) {
         const auto tickRes = seekGate_.tickWithAutoCommit(dtSeconds, seek_);
         if (tickRes.stepped) {
             hudVisibleTimer_ = 3.2f;
@@ -468,6 +665,27 @@ void MovieBlastApp::tickFrame(float dtSeconds) {
     }
 
     if (engine_) {
+        engine_->update();
+        if (engine_->state() == media::PlaybackState::Error && pendingStreamFallback_) {
+            auto fallback = std::move(*pendingStreamFallback_);
+            pendingStreamFallback_.reset();
+            config_->setResumePositionMs(fallback.key, engine_->currentTimeMs());
+            if (openDirectStreamUrl(fallback.url, fallback.title, fallback.key, fallback.protocol) &&
+                !fallback.subtitle.empty()) {
+                if (auto resource = fileSystem_.resolve(fallback.subtitle); resource) {
+                    loadExternalSubtitleResource(*resource, selectedSubEncoding_);
+                }
+            }
+        }
+        if (auto notice = engine_->takePlaybackNotice(); !notice.empty()) {
+            statusBanner_ = std::move(notice);
+            statusBannerTimer_ = 4.0f;
+            lastVideoFrameIndex_ = 0;
+        }
+        if (pauseAfterReopen_ && engine_->state() == media::PlaybackState::Playing) {
+            engine_->pause();
+            pauseAfterReopen_ = false;
+        }
         applyPendingMediaTracks();
 
         const std::int64_t curMs = engine_->currentTimeMs();
@@ -477,8 +695,11 @@ void MovieBlastApp::tickFrame(float dtSeconds) {
             thumbnails_->updateDuration(durMs);
         }
 
-        if (engine_->videoBuffer().copyLatest(scratchVideoFrame_, lastVideoFrameIndex_)) {
-            platform_.uploadVideoFrame(scratchVideoFrame_);
+        const auto playbackState = engine_->state();
+        if (playbackState == media::PlaybackState::Playing || playbackState == media::PlaybackState::Paused) {
+            if (auto frame = engine_->videoBuffer().acquireLatest(lastVideoFrameIndex_)) {
+                platform_.uploadVideoFrame(*frame);
+            }
         }
 
         if (hudVisibleTimer_ > 0.0f &&
@@ -503,6 +724,7 @@ void MovieBlastApp::openBrowser(BrowserModeKind mode) {
     if (browserView_) {
         auto& ctrl = browserView_->controller();
         ctrl.setMode(kitfs::ui::BrowserMode::BrowseFiles);
+        configureBrowserActions();
         if (mode == BrowserModeKind::PickSubtitle) {
             ctrl.setHeaderTitle("SELECT SUBTITLE (.SRT / .SUB)");
             if (activeVideo_.valid()) {
@@ -515,6 +737,24 @@ void MovieBlastApp::openBrowser(BrowserModeKind mode) {
         }
     }
     screen_ = AppScreen::Browser;
+}
+
+void MovieBlastApp::configureBrowserActions() {
+    if (!browserView_) return;
+    auto& browser = browserView_->controller();
+    browser.setActions(kitfs::ui::Actions::NONE);
+    if (browserMode_ == BrowserModeKind::PickSubtitle) {
+        browser.setCustomActions({});
+        browser.setFileFilter(kitfs::ui::Filter::SRT | kitfs::ui::Filter::SUB);
+    } else {
+        browser.setFileFilter(kitfs::ui::Filter::VIDEO);
+        browser.setCustomActions({
+            { "play", "Play", [this](kitfs::Resource file) { (void)openVideoResource(std::move(file)); } },
+            { "play-from-beginning", "Play from Beginning", [this](kitfs::Resource file) {
+                (void)openVideoResource(std::move(file), true);
+            } }
+        });
+    }
 }
 
 void MovieBlastApp::handleBrowserFileOpened(kitfs::Resource resource) {
@@ -550,12 +790,22 @@ void MovieBlastApp::handleBrowserFileOpened(kitfs::Resource resource) {
     (void)openVideoResource(std::move(resource));
 }
 
-bool MovieBlastApp::openVideoResource(kitfs::Resource resource) {
+bool MovieBlastApp::openVideoResource(kitfs::Resource resource, bool fromBeginning) {
     if (!engine_ || !resource.valid()) {
         return false;
     }
 
+    pauseAfterReopen_ = false;
+    pendingStreamFallback_.reset();
+    cecScrubbing_ = false;
+    cecPressedMask_ = 0;
+    cecStepper_.reset();
+    const auto prefs = config_->moviePrefs(resource.uriString());
+    selectedPlaybackMode_ = prefs && prefs->playbackMode ? *prefs->playbackMode : core::PlaybackMode::Auto;
+    engine_->setPlaybackMode(selectedPlaybackMode_);
     seekGate_.releaseAll();
+    pendingTapTimer_ = 0.0f;
+    pendingTapZone_ = 0;
     if (thumbnails_) {
         thumbnails_->stop();
     }
@@ -578,23 +828,49 @@ bool MovieBlastApp::openVideoResource(kitfs::Resource resource) {
             : options_.initialSubtitleEncoding
     );
 
+    // Present an immediate loading frame on interactive launches so remote SMB/HTTP handshakes
+    // never show a blank black screen while connecting.
+    if (!options_.hidden && !isBackgrounded_) {
+        activeVideoTitle_ = resource.displayName();
+        activeVideoProtocol_ = resource.uri().protocol();
+        screen_ = AppScreen::Player;
+        hudVisibleTimer_ = 3.5f;
+        statusBanner_ = "CONNECTING...";
+        statusBannerTimer_ = 2.0f;
+        try {
+            renderFrame();
+        } catch (...) {
+        }
+    }
+
     std::string err;
     if (!engine_->openResource(resource, &err)) {
+        SDL_LogError(
+            SDL_LOG_CATEGORY_APPLICATION,
+            "MovieBlast openResource failed for '%s': %s",
+            resource.uriString().c_str(),
+            err.c_str()
+        );
+        screen_ = AppScreen::Browser;
         statusBanner_ = "PLAYBACK ERROR: " + err;
         statusBannerTimer_ = 4.5f;
         return false;
     }
+    statusBanner_.clear();
+    statusBannerTimer_ = 0.0f;
 
     // Internal/embedded subtitles start disabled by default unless restored from per-movie prefs.
     engine_->setEmbeddedSubtitleTrack(-1);
 
     activeVideo_ = resource;
+    activeDirectUrl_.clear();
+    activeMediaKey_ = resource.uriString();
     activeVideoTitle_ = resource.displayName();
     activeVideoProtocol_ = resource.uri().protocol();
 
     const std::int64_t initialDur = engine_->durationMs();
     std::int64_t resumePos = 0;
-    if (auto saved = config_->resumePositionMs(resource.uriString()); saved.has_value()) {
+    if (auto saved = config_->resumePositionMs(resource.uriString()); !fromBeginning && saved.has_value()) {
         resumePos = *saved;
         if (initialDur <= 0 || resumePos < initialDur - 15000) {
             engine_->seekToMs(resumePos);
@@ -698,6 +974,201 @@ bool MovieBlastApp::openVideoResource(kitfs::Resource resource) {
     return true;
 }
 
+bool MovieBlastApp::openDirectStreamUrl(
+    const std::string& streamUrl,
+    const std::string& displayTitle,
+    const std::string& canonicalMediaKey,
+    kitfs::Protocol badgeProtocol
+) {
+    if (!engine_ || streamUrl.empty()) {
+        return false;
+    }
+
+    pauseAfterReopen_ = false;
+    pendingStreamFallback_.reset();
+    cecScrubbing_ = false;
+    cecPressedMask_ = 0;
+    cecStepper_.reset();
+    const auto prefs = config_->moviePrefs(canonicalMediaKey.empty() ? streamUrl : canonicalMediaKey);
+    selectedPlaybackMode_ = prefs && prefs->playbackMode ? *prefs->playbackMode : core::PlaybackMode::Auto;
+    engine_->setPlaybackMode(selectedPlaybackMode_);
+    seekGate_.releaseAll();
+    pendingTapTimer_ = 0.0f;
+    pendingTapZone_ = 0;
+    if (thumbnails_) {
+        thumbnails_->stop();
+    }
+    platform_.clearVideoFrame();
+    platform_.clearThumbnail();
+    platform_.clearSubtitle();
+    lastVideoFrameIndex_ = 0;
+    lastRenderedSubtitleText_.clear();
+    activeExtSub_.reset();
+    selectedEmbeddedSubTrackId_ = -1;
+    pendingSavedAudioTrackId_.reset();
+    pendingSavedEmbeddedSubTrackId_.reset();
+    showSubtitles_ = false;
+    discoveredSidecars_.clear();
+
+    selectedSubEncoding_ = subtitles::encodingFromKey(
+        options_.initialSubtitleEncoding.empty()
+            ? config_->defaultSubtitleEncoding()
+            : options_.initialSubtitleEncoding
+    );
+
+    std::string err;
+    if (!engine_->openDirectUrl(streamUrl, &err)) {
+        statusBanner_ = "STREAM ERROR: " + err;
+        statusBannerTimer_ = 4.5f;
+        return false;
+    }
+
+    engine_->setEmbeddedSubtitleTrack(-1);
+
+    activeVideo_ = {};
+    activeDirectUrl_ = streamUrl;
+    activeMediaKey_ = !canonicalMediaKey.empty() ? canonicalMediaKey : streamUrl;
+    activeVideoTitle_ = !displayTitle.empty() ? displayTitle : "Stream";
+    activeVideoProtocol_ = badgeProtocol;
+
+    const std::int64_t initialDur = engine_->durationMs();
+    std::int64_t resumePos = 0;
+    if (auto saved = config_->resumePositionMs(activeMediaKey_); saved.has_value()) {
+        resumePos = *saved;
+        if (initialDur <= 0 || resumePos < initialDur - 15000) {
+            engine_->seekToMs(resumePos);
+        } else {
+            resumePos = 0;
+        }
+    }
+
+    seek_.reset(initialDur, resumePos);
+    if (thumbnails_) {
+        thumbnails_->openForDirectUrl(
+            streamUrl,
+            activeMediaKey_,
+            initialDur,
+            core::SegmentSeekController::kDefaultSegmentMs
+        );
+        thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
+    }
+
+    const auto savedPrefs = config_->moviePrefs(activeMediaKey_);
+    if (savedPrefs.has_value() && savedPrefs->subtitleEncoding.has_value()) {
+        selectedSubEncoding_ = subtitles::encodingFromKey(*savedPrefs->subtitleEncoding);
+    }
+    if (savedPrefs.has_value() && savedPrefs->audioTrackId.has_value()) {
+        pendingSavedAudioTrackId_ = *savedPrefs->audioTrackId;
+    }
+    if (savedPrefs.has_value() && savedPrefs->subtitleKind == core::SavedSubtitleKind::Embedded &&
+        savedPrefs->embeddedSubtitleTrackId >= 0) {
+        const bool wantShow = savedPrefs->showSubtitles.value_or(true);
+        selectedEmbeddedSubTrackId_ = savedPrefs->embeddedSubtitleTrackId;
+        showSubtitles_ = wantShow;
+        if (wantShow) {
+            pendingSavedEmbeddedSubTrackId_ = selectedEmbeddedSubTrackId_;
+        }
+    } else {
+        showSubtitles_ = false;
+    }
+
+    applyPendingMediaTracks();
+    rebuildSubtitleChoices();
+
+    statusBanner_.clear();
+    statusBannerTimer_ = 0.0f;
+    overlay_ = PlayerOverlay::None;
+    hudVisibleTimer_ = 3.5f;
+    screen_ = AppScreen::Player;
+    return true;
+}
+
+bool MovieBlastApp::applyLaunchHandoff(const core::LaunchHandoffRequest& request) {
+    if (!request.valid()) {
+        return false;
+    }
+
+    SDL_LogInfo(
+        SDL_LOG_CATEGORY_APPLICATION,
+        "MovieBlast applying handoff: media='%s' fallback='%s' creds=%d enc='%s'",
+        request.mediaUri.c_str(),
+        request.fallbackStreamUrl.c_str(),
+        request.hasCredentials ? 1 : 0,
+        request.filenameEncoding.c_str()
+    );
+
+    if (!request.filenameEncoding.empty()) {
+        const auto enc = kitfs::textEncodingFromKey(request.filenameEncoding);
+        selectedFsEncoding_ = enc;
+        fileSystem_.setFallbackFilenameEncoding(enc);
+    }
+
+    kitfs::Protocol fallbackBadge = kitfs::Protocol::WebDav;
+    std::string fallbackTitle = request.displayTitle;
+
+    if (!request.mediaUri.empty()) {
+        auto resolved = fileSystem_.resolve(request.mediaUri);
+        if (resolved.ok()) {
+            fallbackBadge = resolved->uri().protocol();
+            if (fallbackTitle.empty()) {
+                fallbackTitle = resolved->displayName();
+            }
+            if (resolved->uri().isRemote() && request.hasCredentials) {
+                kitfs::Credentials creds;
+                creds.username = request.credUsername;
+                creds.password = request.credPassword;
+                creds.domain = request.credDomain;
+                creds.anonymous = request.credUsername.empty() && request.credPassword.empty();
+                fileSystem_.credentials().setForUri(
+                    resolved->uri(),
+                    std::move(creds),
+                    request.saveCredentials
+                );
+                fileSystem_.disconnect(resolved->uri());
+            }
+
+            if (openVideoResource(*resolved)) {
+                if (!request.fallbackStreamUrl.empty()) {
+                    pendingStreamFallback_ = StreamFallback { request.fallbackStreamUrl, fallbackTitle,
+                        resolved->uriString(), request.subtitleUri, fallbackBadge };
+                }
+                if (!request.displayTitle.empty()) {
+                    activeVideoTitle_ = request.displayTitle;
+                }
+                if (!request.subtitleUri.empty()) {
+                    if (auto subRes = fileSystem_.resolve(request.subtitleUri); subRes.ok()) {
+                        (void)loadExternalSubtitleResource(*subRes, selectedSubEncoding_);
+                    }
+                }
+                return true;
+            }
+        } else {
+            statusBanner_ = "OPEN ERROR: " + resolved.error().message;
+            statusBannerTimer_ = 4.0f;
+        }
+    }
+
+    if (!request.fallbackStreamUrl.empty()) {
+        if (fallbackTitle.empty()) {
+            const std::string& src = !request.mediaUri.empty() ? request.mediaUri : request.fallbackStreamUrl;
+            const auto slash = src.rfind('/');
+            fallbackTitle = (slash != std::string::npos && slash + 1 < src.size())
+                ? src.substr(slash + 1)
+                : src;
+        }
+        if (openDirectStreamUrl(request.fallbackStreamUrl, fallbackTitle, request.mediaUri, fallbackBadge)) {
+            if (!request.subtitleUri.empty()) {
+                if (auto subRes = fileSystem_.resolve(request.subtitleUri); subRes.ok()) {
+                    (void)loadExternalSubtitleResource(*subRes, selectedSubEncoding_);
+                }
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
 std::optional<std::string> MovieBlastApp::discoverSidecarSubtitles(const kitfs::Resource& videoResource) {
     discoveredSidecars_.clear();
     const std::string videoName = videoResource.displayName();
@@ -784,8 +1255,8 @@ void MovieBlastApp::saveActiveMoviePrefs(
     std::optional<int> embSubIdOverride,
     std::optional<std::string> encodingOverride
 ) {
-    if (!config_ || !activeVideo_.valid()) return;
-    core::MovieMediaPrefs prefs = config_->moviePrefs(activeVideo_.uriString()).value_or(core::MovieMediaPrefs {});
+    if (!config_ || activeMediaKey_.empty()) return;
+    core::MovieMediaPrefs prefs = config_->moviePrefs(activeMediaKey_).value_or(core::MovieMediaPrefs {});
 
     if (audioTrackOverride.has_value()) {
         prefs.audioTrackId = *audioTrackOverride;
@@ -806,7 +1277,7 @@ void MovieBlastApp::saveActiveMoviePrefs(
         prefs.subtitleEncoding = *encodingOverride;
     }
 
-    config_->setMoviePrefs(activeVideo_.uriString(), std::move(prefs));
+    config_->setMoviePrefs(activeMediaKey_, std::move(prefs));
     config_->save();
 }
 
@@ -875,7 +1346,7 @@ bool MovieBlastApp::loadExternalSubtitleResource(
 
 void MovieBlastApp::setSubtitleEncoding(subtitles::SubtitleEncoding encoding) {
     selectedSubEncoding_ = encoding;
-    if (activeVideo_.valid()) {
+    if (!activeMediaKey_.empty()) {
         saveActiveMoviePrefs(
             std::nullopt,
             std::nullopt,
@@ -1027,6 +1498,92 @@ void MovieBlastApp::cycleFilenameEncoding(int delta) {
     setFilenameEncoding(encs[static_cast<std::size_t>(next)].encoding);
 }
 
+void MovieBlastApp::setPlaybackMode(core::PlaybackMode mode) {
+    if (!engine_ || activeMediaKey_.empty() || selectedPlaybackMode_ == mode) return;
+    const auto previousMode = selectedPlaybackMode_;
+    const auto position = std::max<std::int64_t>(0, engine_->currentTimeMs());
+    const bool paused = engine_->state() == media::PlaybackState::Paused;
+    const int audioTrack = engine_->currentAudioTrack();
+    seekGate_.releaseAll();
+    seek_.cancelScrub();
+    cecScrubbing_ = false;
+    cecPressedMask_ = 0;
+    cecStepper_.reset();
+    if (thumbnails_) thumbnails_->stop();
+
+    auto reopen = [&]() {
+        std::string err;
+        const bool ok = activeVideo_.valid()
+            ? engine_->openResource(activeVideo_, &err)
+            : engine_->openDirectUrl(activeDirectUrl_, &err);
+        if (!ok) statusBanner_ = "PLAYBACK ERROR: " + err;
+        return ok;
+    };
+    engine_->setPlaybackMode(mode);
+    if (!reopen()) {
+        engine_->setPlaybackMode(previousMode);
+        if (!reopen()) {
+            statusBannerTimer_ = 5.0f;
+            return;
+        }
+        mode = previousMode;
+    }
+    selectedPlaybackMode_ = mode;
+    engine_->seekToMs(position);
+    pauseAfterReopen_ = paused;
+    if (paused && engine_->state() == media::PlaybackState::Playing) {
+        engine_->pause();
+        pauseAfterReopen_ = false;
+    }
+    pendingSavedAudioTrackId_ = audioTrack;
+    if (showSubtitles_ && !activeExtSub_ && selectedEmbeddedSubTrackId_ >= 0) {
+        pendingSavedEmbeddedSubTrackId_ = selectedEmbeddedSubTrackId_;
+    }
+    applyPendingMediaTracks();
+    platform_.clearVideoFrame();
+    platform_.clearThumbnail();
+    lastVideoFrameIndex_ = 0;
+    seek_.reset(engine_->durationMs(), position);
+    if (thumbnails_) {
+        if (activeVideo_.valid()) {
+            thumbnails_->openForMedia(activeVideo_, engine_->durationMs());
+        } else {
+            thumbnails_->openForDirectUrl(activeDirectUrl_, activeMediaKey_, engine_->durationMs());
+        }
+        thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
+    }
+    auto prefs = config_->moviePrefs(activeMediaKey_).value_or(core::MovieMediaPrefs {});
+    prefs.playbackMode = mode;
+    config_->setMoviePrefs(activeMediaKey_, std::move(prefs));
+    config_->save();
+    statusBanner_ = "PLAYBACK MODE: " + std::string(core::playbackModeDisplayName(mode));
+    statusBannerTimer_ = 3.0f;
+}
+
+void MovieBlastApp::cyclePlaybackMode(int delta) {
+    const int next = (static_cast<int>(selectedPlaybackMode_) + delta + 3) % 3;
+    setPlaybackMode(static_cast<core::PlaybackMode>(next));
+}
+
+void MovieBlastApp::setRemoteSeekMode(core::RemoteSeekMode mode) {
+    if (!config_) return;
+    seekGate_.releaseAll();
+    seek_.cancelScrub();
+    cecScrubbing_ = false;
+    cecPressedMask_ = 0;
+    cecStepper_.reset();
+    config_->setRemoteSeekMode(mode);
+    platform_.setRemoteSeekMode(mode);
+    config_->save();
+    statusBanner_ = "REMOTE SEEK: " + std::string(core::remoteSeekModeDisplayName(mode));
+    statusBannerTimer_ = 3.0f;
+}
+
+void MovieBlastApp::cycleRemoteSeekMode(int delta) {
+    const int next = (static_cast<int>(config_->remoteSeekMode()) + delta + 3) % 3;
+    setRemoteSeekMode(static_cast<core::RemoteSeekMode>(next));
+}
+
 void MovieBlastApp::cycleSubtitleEncoding(int delta) {
     const auto& encs = subtitles::supportedEncodings();
     int idx = 0;
@@ -1129,23 +1686,33 @@ void MovieBlastApp::rebuildSubtitleChoices() {
 }
 
 void MovieBlastApp::closeActiveVideoToBrowser() {
+    pendingStreamFallback_.reset();
+    cecScrubbing_ = false;
+    cecPressedMask_ = 0;
+    cecStepper_.reset();
+    pauseAfterReopen_ = false;
     seekGate_.releaseAll();
+    pendingTapTimer_ = 0.0f;
+    pendingTapZone_ = 0;
     if (thumbnails_) {
         thumbnails_->stop();
     }
-    if (engine_ && activeVideo_.valid()) {
+    if (engine_ && !activeMediaKey_.empty()) {
         const std::int64_t pos = engine_->currentTimeMs();
         const std::int64_t dur = engine_->durationMs();
         if (dur > 0 && pos > 10000 && pos < dur - 15000) {
-            config_->setResumePositionMs(activeVideo_.uriString(), pos);
+            config_->setResumePositionMs(activeMediaKey_, pos);
         } else if (dur > 0 && pos >= dur - 15000) {
-            config_->clearResumePosition(activeVideo_.uriString());
+            config_->clearResumePosition(activeMediaKey_);
         }
         config_->save();
     }
     if (engine_) {
         engine_->close();
     }
+    activeVideo_ = {};
+    activeMediaKey_.clear();
+    activeDirectUrl_.clear();
     platform_.clearVideoFrame();
     platform_.clearThumbnail();
     platform_.clearSubtitle();
@@ -1443,52 +2010,137 @@ void MovieBlastApp::handleAddSourceCommand(platform::UiCommand cmd) {
     }
 }
 
-void MovieBlastApp::handleAddSourcePointer(const platform::PointerEvent& ptr) {
-    if (!addSourceModal_.open || !ptr.leftClick) return;
-    const auto outSize = platform_.outputSize();
-    const int w = outSize.x > 0 ? outSize.x : kUiWidth;
-    const int h = outSize.y > 0 ? outSize.y : kUiHeight;
+void MovieBlastApp::handleAddSourceTap(float wx, float wy, bool openOskOnFieldTap) {
+    if (!addSourceModal_.open) return;
+    const int w = logicalW_;
+    const int h = logicalH_;
     const auto& proto = kSourceProtos[static_cast<std::size_t>(addSourceModal_.protocolIndex)];
     const int fieldRows = proto.isRemote ? (proto.isSmb ? 8 : 7) : 3;
-    const int mw = 820;
-    const int baseH = 160 + fieldRows * 44;
-    const int mh = addSourceModal_.oskOpen ? (baseH + 186) : baseH;
+    const int mw = std::min(820, w - 24);
+    const int rowPitch = (w < 600) ? 40 : 44;
+    const int baseH = 152 + fieldRows * rowPitch;
+    const int mh = addSourceModal_.oskOpen ? (baseH + 178) : baseH;
     const int mx = (w - mw) / 2;
-    const int my = std::max(16, (h - mh) / 2);
+    const int my = std::max(12, (h - mh) / 2);
+    const int labelW = (w < 600) ? 116 : 220;
 
     const auto fields = visibleAddSourceFields();
-    int fy = my + 84;
+    int fy = my + 78;
     for (auto f : fields) {
         if (f == AddSourceModalState::Field::Submit || f == AddSourceModalState::Field::Cancel) continue;
-        if (pointInRect(ptr.x, ptr.y, { mx + 220, fy, mw - 248, 36 })) {
+        if (pointInRect(wx, wy, { mx + labelW, fy, mw - labelW - 18, rowPitch - 6 })) {
             addSourceModal_.focusedField = f;
-            addSourceModal_.oskOpen = false;
             if (f == AddSourceModalState::Field::Protocol) {
+                addSourceModal_.oskOpen = false;
                 const int pCount = static_cast<int>(kSourceProtos.size());
                 addSourceModal_.protocolIndex = (addSourceModal_.protocolIndex + 1) % pCount;
             } else if (f == AddSourceModalState::Field::SaveCredentials) {
+                addSourceModal_.oskOpen = false;
                 addSourceModal_.saveCredentials = !addSourceModal_.saveCredentials;
             } else if (f == AddSourceModalState::Field::FilenameEncoding) {
+                addSourceModal_.oskOpen = false;
                 const int eCount = static_cast<int>(kitfs::supportedTextEncodings().size()) + 1;
                 addSourceModal_.filenameEncodingIndex =
                     (addSourceModal_.filenameEncodingIndex + 1) % eCount;
+            } else {
+                addSourceModal_.oskOpen = openOskOnFieldTap;
             }
             return;
         }
-        fy += 44;
+        fy += rowPitch;
     }
 
-    const int btnY = fy + 10;
-    const int btnW = (mw - 76) / 2;
-    if (pointInRect(ptr.x, ptr.y, { mx + 28, btnY, btnW, 44 })) {
+    const int btnY = fy + 8;
+    const int btnW = (mw - 52) / 2;
+    if (pointInRect(wx, wy, { mx + 18, btnY, btnW, 42 })) {
         submitAddSourceModal();
         return;
     }
-    if (pointInRect(ptr.x, ptr.y, { mx + 48 + btnW, btnY, btnW, 44 })) {
+    if (pointInRect(wx, wy, { mx + 34 + btnW, btnY, btnW, 42 })) {
         addSourceModal_.open = false;
         addSourceModal_.oskOpen = false;
         return;
     }
+
+    if (addSourceModal_.oskOpen) {
+        const auto& rows = kitfs::ui::BrowserController::oskRows(addSourceModal_.oskUpper);
+        const int oskY = btnY + 52;
+        constexpr int keyH = 28;
+        constexpr int keyGap = 4;
+        for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+            const auto& rowStr = rows[static_cast<std::size_t>(r)];
+            const int cols = static_cast<int>(rowStr.size());
+            const int keyW = (mw - 36 - keyGap * (cols - 1)) / cols;
+            for (int c = 0; c < cols; ++c) {
+                const kit2d::Rect kr { mx + 18 + c * (keyW + keyGap), oskY + r * (keyH + keyGap), keyW, keyH };
+                if (pointInRect(wx, wy, kr)) {
+                    dispatchTextChar(rowStr[static_cast<std::size_t>(c)]);
+                    return;
+                }
+            }
+        }
+        const int utilRow = static_cast<int>(rows.size());
+        const int utilW = (mw - 36 - keyGap * 3) / 4;
+        const int utilY = oskY + utilRow * (keyH + keyGap);
+        for (int c = 0; c < 4; ++c) {
+            const kit2d::Rect kr { mx + 18 + c * (utilW + keyGap), utilY, utilW, keyH };
+            if (pointInRect(wx, wy, kr)) {
+                switch (c) {
+                case 0: addSourceModal_.oskUpper = !addSourceModal_.oskUpper; break;
+                case 1: dispatchTextChar(' '); break;
+                case 2: dispatchBackspace(); break;
+                case 3: addSourceModal_.oskOpen = false; break;
+                default: break;
+                }
+                return;
+            }
+        }
+    }
+}
+
+void MovieBlastApp::handleAddSourcePointer(const platform::PointerEvent& ptr) {
+    if (!addSourceModal_.open || !ptr.leftClick) return;
+    const kit2d::Vec2 world = uiViewport_.unproject({ ptr.x, ptr.y });
+    handleAddSourceTap(world.x, world.y, isPhoneLayout());
+}
+
+void MovieBlastApp::dispatchTouch(platform::TouchEventPhase phase, float x, float y) {
+    const kit2d::Vec2 world = uiViewport_.unproject({ x, y });
+
+    if (screen_ == AppScreen::Browser) {
+        if (addSourceModal_.open) {
+            if (phase == platform::TouchEventPhase::Up) {
+                handleAddSourceTap(world.x, world.y, /*openOskOnFieldTap=*/true);
+            }
+            return;
+        }
+        if (!browserView_) return;
+        if (phase == platform::TouchEventPhase::Up && handleBrowserEncodingPillTap(world.x, world.y)) {
+            browserView_->handleTouchInput(kitfs::ui::TouchPhase::Cancel, x, y, &uiViewport_);
+            return;
+        }
+        browserView_->handleTouchInput(toKitfsTouchPhase(phase), x, y, &uiViewport_);
+        return;
+    }
+
+    handlePlayerTouch(phase, world.x, world.y);
+}
+
+void MovieBlastApp::dispatchPointer(const platform::PointerEvent& ptr) {
+    if (screen_ == AppScreen::Browser) {
+        if (addSourceModal_.open) {
+            handleAddSourcePointer(ptr);
+            return;
+        }
+        if (!browserView_) return;
+        if (handleBrowserEncodingPillClick(ptr)) return;
+        browserView_->handlePointerInput(
+            ptr.x, ptr.y, ptr.leftClick, ptr.rightClick, ptr.scrollY, &uiViewport_
+        );
+        return;
+    }
+
+    handlePlayerPointer(ptr);
 }
 
 void MovieBlastApp::dispatchCommand(platform::UiCommand cmd) {
@@ -1503,11 +2155,33 @@ void MovieBlastApp::dispatchCommand(platform::UiCommand cmd) {
     }
 }
 
-void MovieBlastApp::dispatchSeekEdge(int direction, bool pressed) {
+void MovieBlastApp::dispatchSeekEdge(int direction, bool pressed, bool discrete) {
     if (screen_ != AppScreen::Player || overlay_ != PlayerOverlay::None) {
         return;
     }
+    if (direction == 0) return;
     hudVisibleTimer_ = 3.2f;
+    if (discrete) {
+        const unsigned bit = direction < 0 ? 1u : 2u;
+        if (!pressed) {
+            cecPressedMask_ &= ~bit;
+            return; // A CEC release never arms automatic seek commit.
+        }
+        if ((cecPressedMask_ & bit) != 0) return;
+        cecPressedMask_ |= bit;
+        seekGate_.releaseAll();
+        if (!cecScrubbing_ || !seek_.isScrubbing()) cecStepper_.reset();
+        cecScrubbing_ = true;
+        const int segments = cecStepper_.stepForPress(direction, SDL_GetTicks());
+        seek_.stepSegment((direction < 0 ? -1 : 1) * segments);
+        if (thumbnails_) thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
+        return;
+    }
+    if (cecScrubbing_ && !pressed) return;
+    if (pressed) {
+        cecScrubbing_ = false;
+        cecPressedMask_ = 0;
+    }
     if (seekGate_.onPhysicalDirection(direction, pressed, seek_)) {
         if (thumbnails_) {
             thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
@@ -1557,6 +2231,9 @@ void MovieBlastApp::handlePlayerCommand(platform::UiCommand cmd) {
     switch (cmd) {
     case platform::UiCommand::Confirm:
         if (seek_.isScrubbing()) {
+            cecScrubbing_ = false;
+            cecPressedMask_ = 0;
+            cecStepper_.reset();
             // Instant commit when explicitly pressing OK/Enter while scrubbing.
             if (auto targetMs = seek_.commitSeek(); targetMs.has_value() && engine_) {
                 seekGate_.releaseAll();
@@ -1571,6 +2248,9 @@ void MovieBlastApp::handlePlayerCommand(platform::UiCommand cmd) {
 
     case platform::UiCommand::Back:
         if (seek_.isScrubbing()) {
+            cecScrubbing_ = false;
+            cecPressedMask_ = 0;
+            cecStepper_.reset();
             seekGate_.releaseAll();
             seek_.cancelScrub();
         } else {
@@ -1631,7 +2311,7 @@ void MovieBlastApp::handleSettingsOverlayCommand(platform::UiCommand cmd) {
     // 2: Subtitle Encoding (< ... >)
     // 3: Audio Streams (submenu >)
     // 4: Filename Encoding (< ... >)
-    constexpr int kRows = 5;
+    constexpr int kRows = kSettingsRows;
 
     auto openSubtitlesSubmenu = [&]() {
         rebuildSubtitleChoices();
@@ -1683,6 +2363,10 @@ void MovieBlastApp::handleSettingsOverlayCommand(platform::UiCommand cmd) {
             cycleSubtitleEncoding(-1);
         } else if (settingsOverlayIndex_ == 4) {
             cycleFilenameEncoding(-1);
+        } else if (settingsOverlayIndex_ == 5) {
+            cyclePlaybackMode(-1);
+        } else if (settingsOverlayIndex_ == 6) {
+            cycleRemoteSeekMode(-1);
         }
         break;
     case platform::UiCommand::Right:
@@ -1696,6 +2380,10 @@ void MovieBlastApp::handleSettingsOverlayCommand(platform::UiCommand cmd) {
             openAudioSubmenu();
         } else if (settingsOverlayIndex_ == 4) {
             cycleFilenameEncoding(+1);
+        } else if (settingsOverlayIndex_ == 5) {
+            cyclePlaybackMode(+1);
+        } else if (settingsOverlayIndex_ == 6) {
+            cycleRemoteSeekMode(+1);
         }
         break;
     case platform::UiCommand::Confirm:
@@ -1709,6 +2397,10 @@ void MovieBlastApp::handleSettingsOverlayCommand(platform::UiCommand cmd) {
             openAudioSubmenu();
         } else if (settingsOverlayIndex_ == 4) {
             cycleFilenameEncoding(+1);
+        } else if (settingsOverlayIndex_ == 5) {
+            cyclePlaybackMode(+1);
+        } else if (settingsOverlayIndex_ == 6) {
+            cycleRemoteSeekMode(+1);
         }
         break;
     case platform::UiCommand::Subtitles:
@@ -1866,30 +2558,170 @@ void MovieBlastApp::handleAudioOverlayCommand(platform::UiCommand cmd) {
     }
 }
 
-void MovieBlastApp::handlePlayerPointer(const platform::PointerEvent& ptr) {
-    const auto outSize = platform_.outputSize();
-    const int w = outSize.x > 0 ? outSize.x : kUiWidth;
-    const int h = outSize.y > 0 ? outSize.y : kUiHeight;
+void MovieBlastApp::triggerTapSeek(int direction) {
+    cecScrubbing_ = false;
+    cecPressedMask_ = 0;
+    if (direction == 0) return;
+    hudVisibleTimer_ = 3.2f;
+    seek_.stepSegment(direction < 0 ? -1 : +1);
+    seekGate_.armAutoCommit();
+    seekTapRippleDir_ = direction < 0 ? -1 : +1;
+    seekTapRippleTimer_ = 0.75f;
+    if (thumbnails_) {
+        thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
+    }
+}
 
-    if (ptr.scrollY != 0 && overlay_ != PlayerOverlay::None) {
-        handlePlayerCommand(ptr.scrollY > 0 ? platform::UiCommand::Up : platform::UiCommand::Down);
+void MovieBlastApp::scrubTimelineAtX(float wx, int w) {
+    cecScrubbing_ = false;
+    cecPressedMask_ = 0;
+    const int padX = (w < 600) ? 20 : 64;
+    const int barX = padX;
+    const int barW = std::max(80, w - padX * 2);
+    const float frac = std::clamp((wx - static_cast<float>(barX)) / static_cast<float>(barW), 0.0f, 1.0f);
+    const int seg = static_cast<int>(frac * static_cast<float>(std::max(1, seek_.totalSegments() - 1)));
+    seek_.selectSegment(seg);
+    seekGate_.armAutoCommit();
+    hudVisibleTimer_ = 3.2f;
+    if (thumbnails_) {
+        thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
+    }
+}
+
+void MovieBlastApp::handlePlayerTouch(platform::TouchEventPhase phase, float wx, float wy) {
+    const int w = logicalW_;
+    const int h = logicalH_;
+    hudVisibleTimer_ = 3.2f;
+
+    if (overlay_ != PlayerOverlay::None) {
+        switch (phase) {
+        case platform::TouchEventPhase::Down:
+            playerTouch_ = {};
+            playerTouch_.active = true;
+            playerTouch_.startX = wx;
+            playerTouch_.startY = wy;
+            playerTouch_.lastY = wy;
+            break;
+        case platform::TouchEventPhase::Move:
+            if (!playerTouch_.active) return;
+            if (std::fabs(wy - playerTouch_.startY) > 14.0f) {
+                playerTouch_.draggingOverlay = true;
+            }
+            if (playerTouch_.draggingOverlay) {
+                playerTouch_.dragAccumY += (wy - playerTouch_.lastY);
+                constexpr float kStepPx = 42.0f;
+                while (playerTouch_.dragAccumY <= -kStepPx) {
+                    handlePlayerCommand(platform::UiCommand::Down);
+                    playerTouch_.dragAccumY += kStepPx;
+                }
+                while (playerTouch_.dragAccumY >= kStepPx) {
+                    handlePlayerCommand(platform::UiCommand::Up);
+                    playerTouch_.dragAccumY -= kStepPx;
+                }
+            }
+            playerTouch_.lastY = wy;
+            break;
+        case platform::TouchEventPhase::Up: {
+            const bool wasDragging = playerTouch_.draggingOverlay;
+            playerTouch_ = {};
+            if (!wasDragging) {
+                handlePlayerTapAtWorld(wx, wy);
+            }
+            break;
+        }
+        case platform::TouchEventPhase::Cancel:
+            playerTouch_ = {};
+            break;
+        }
         return;
     }
-    if (!ptr.leftClick) return;
+
+    const int padX = (w < 600) ? 20 : 64;
+    const int barX = padX;
+    const int barW = std::max(80, w - padX * 2);
+    const int barY = h - 86;
+    const bool inTopHud = (wy < 72.0f);
+    const bool inTimeline = pointInRect(wx, wy, { barX, barY - 26, barW, 56 });
+
+    switch (phase) {
+    case platform::TouchEventPhase::Down: {
+        playerTouch_ = {};
+        playerTouch_.active = true;
+        playerTouch_.startX = wx;
+        playerTouch_.startY = wy;
+        playerTouch_.lastY = wy;
+        if (inTimeline) {
+            playerTouch_.draggingTimeline = true;
+            scrubTimelineAtX(wx, w);
+        } else if (!inTopHud) {
+            const float leftEdge = static_cast<float>(w) * 0.35f;
+            const float rightEdge = static_cast<float>(w) * 0.65f;
+            if (wx < leftEdge) {
+                playerTouch_.holdSeekDir = -1;
+            } else if (wx > rightEdge) {
+                playerTouch_.holdSeekDir = +1;
+            }
+        }
+        break;
+    }
+    case platform::TouchEventPhase::Move: {
+        if (!playerTouch_.active) return;
+        if (playerTouch_.draggingTimeline) {
+            scrubTimelineAtX(wx, w);
+        } else {
+            const float dx = wx - playerTouch_.startX;
+            const float dy = wy - playerTouch_.startY;
+            if (!playerTouch_.holdSeekActive && (dx * dx + dy * dy) > (24.0f * 24.0f)) {
+                playerTouch_.holdSeekDir = 0;
+            }
+        }
+        break;
+    }
+    case platform::TouchEventPhase::Up: {
+        if (!playerTouch_.active) return;
+        const bool wasTimeline = playerTouch_.draggingTimeline;
+        const bool wasHoldSeek = playerTouch_.holdSeekActive;
+        const int holdDir = playerTouch_.holdSeekDir;
+        playerTouch_ = {};
+
+        if (wasHoldSeek && holdDir != 0) {
+            dispatchSeekEdge(holdDir, false);
+            return;
+        }
+        if (wasTimeline) {
+            return;
+        }
+        handlePlayerTapAtWorld(wx, wy);
+        break;
+    }
+    case platform::TouchEventPhase::Cancel: {
+        if (playerTouch_.holdSeekActive && playerTouch_.holdSeekDir != 0) {
+            dispatchSeekEdge(playerTouch_.holdSeekDir, false);
+        }
+        playerTouch_ = {};
+        break;
+    }
+    }
+}
+
+void MovieBlastApp::handlePlayerTapAtWorld(float wx, float wy) {
+    const int w = logicalW_;
+    const int h = logicalH_;
 
     if (overlay_ == PlayerOverlay::Settings) {
-        constexpr int kRows = 5;
-        const int pw = 740;
-        const int ph = 132 + kRows * 52;
+        constexpr int kRows = kSettingsRows;
+        const int rowPitch = settingsRowPitch(h);
+        const int pw = std::min(740, w - 28);
+        const int ph = 132 + kRows * rowPitch;
         const int px = (w - pw) / 2;
         const int py = (h - ph) / 2;
-        if (!pointInRect(ptr.x, ptr.y, { px, py, pw, ph })) {
+        if (!pointInRect(wx, wy, { px, py, pw, ph })) {
             overlay_ = PlayerOverlay::None;
             return;
         }
         for (int i = 0; i < kRows; ++i) {
-            const int ry = py + 84 + i * 52;
-            if (pointInRect(ptr.x, ptr.y, { px + 24, ry, pw - 48, 44 })) {
+            const int ry = py + 84 + i * rowPitch;
+            if (pointInRect(wx, wy, { px + 18, ry, pw - 36, rowPitch - 8 })) {
                 settingsOverlayIndex_ = i;
                 handleSettingsOverlayCommand(platform::UiCommand::Confirm);
                 return;
@@ -1901,17 +2733,21 @@ void MovieBlastApp::handlePlayerPointer(const platform::PointerEvent& ptr) {
     if (overlay_ == PlayerOverlay::Subtitles) {
         const int total = static_cast<int>(subtitleChoices_.size());
         const int visible = std::max(1, std::min(total, 7));
-        const int pw = 740;
+        const int pw = std::min(740, w - 28);
         const int ph = 132 + visible * 48;
         const int px = (w - pw) / 2;
         const int py = (h - ph) / 2;
-        if (!pointInRect(ptr.x, ptr.y, { px, py, pw, ph })) {
+        if (!pointInRect(wx, wy, { px, py, pw, ph })) {
+            overlay_ = returnToSettingsFromSubmenu_ ? PlayerOverlay::Settings : PlayerOverlay::None;
+            return;
+        }
+        if (pointInRect(wx, wy, { px, py, pw, 72 })) {
             overlay_ = returnToSettingsFromSubmenu_ ? PlayerOverlay::Settings : PlayerOverlay::None;
             return;
         }
         for (int i = 0; i < visible && (subtitleOverlayScroll_ + i) < total; ++i) {
             const int ry = py + 84 + i * 48;
-            if (pointInRect(ptr.x, ptr.y, { px + 24, ry, pw - 48, 40 })) {
+            if (pointInRect(wx, wy, { px + 18, ry, pw - 36, 40 })) {
                 subtitleOverlayIndex_ = subtitleOverlayScroll_ + i;
                 handleSubtitleOverlayCommand(platform::UiCommand::Confirm);
                 return;
@@ -1924,17 +2760,21 @@ void MovieBlastApp::handlePlayerPointer(const platform::PointerEvent& ptr) {
         const auto tracks = selectableAudioTracks();
         const int total = static_cast<int>(tracks.size());
         const int visible = std::max(1, std::min(total, 7));
-        const int pw = 700;
+        const int pw = std::min(700, w - 28);
         const int ph = 132 + visible * 48;
         const int px = (w - pw) / 2;
         const int py = (h - ph) / 2;
-        if (!pointInRect(ptr.x, ptr.y, { px, py, pw, ph })) {
+        if (!pointInRect(wx, wy, { px, py, pw, ph })) {
+            overlay_ = returnToSettingsFromSubmenu_ ? PlayerOverlay::Settings : PlayerOverlay::None;
+            return;
+        }
+        if (pointInRect(wx, wy, { px, py, pw, 72 })) {
             overlay_ = returnToSettingsFromSubmenu_ ? PlayerOverlay::Settings : PlayerOverlay::None;
             return;
         }
         for (int i = 0; i < visible && (audioOverlayScroll_ + i) < total; ++i) {
             const int ry = py + 84 + i * 48;
-            if (pointInRect(ptr.x, ptr.y, { px + 24, ry, pw - 48, 40 })) {
+            if (pointInRect(wx, wy, { px + 18, ry, pw - 36, 40 })) {
                 audioOverlayIndex_ = audioOverlayScroll_ + i;
                 handleAudioOverlayCommand(platform::UiCommand::Confirm);
                 return;
@@ -1943,23 +2783,85 @@ void MovieBlastApp::handlePlayerPointer(const platform::PointerEvent& ptr) {
         return;
     }
 
-    // Clicking on the timeline bar snaps cleanly to that 10-second segment and auto-commits after a brief preview!
-    const int barX = 64;
-    const int barW = w - 128;
-    const int barY = h - 98;
-    if (pointInRect(ptr.x, ptr.y, { barX, barY - 18, barW, 44 })) {
-        const float frac = std::clamp((ptr.x - static_cast<float>(barX)) / static_cast<float>(barW), 0.0f, 1.0f);
+    // Top HUD touch buttons: < BACK (top-left) and MENU (top-right)
+    const int topPad = (w < 600) ? 14 : 48;
+    const kit2d::Rect backBtn { topPad, 16, 98, 36 };
+    const kit2d::Rect menuBtn { w - topPad - 104, 16, 104, 36 };
+    if (pointInRect(wx, wy, backBtn)) {
+        pendingTapTimer_ = 0.0f;
+        pendingTapZone_ = 0;
+        handlePlayerCommand(platform::UiCommand::Back);
+        return;
+    }
+    if (pointInRect(wx, wy, menuBtn)) {
+        pendingTapTimer_ = 0.0f;
+        pendingTapZone_ = 0;
+        handlePlayerCommand(platform::UiCommand::Up);
+        return;
+    }
+
+    // Clicking/tapping on the timeline bar snaps cleanly to that 10-second segment!
+    const int padX = (w < 600) ? 20 : 64;
+    const int barX = padX;
+    const int barW = std::max(80, w - padX * 2);
+    const int barY = h - 86;
+    if (pointInRect(wx, wy, { barX, barY - 26, barW, 56 })) {
+        pendingTapTimer_ = 0.0f;
+        pendingTapZone_ = 0;
+        const float frac = std::clamp((wx - static_cast<float>(barX)) / static_cast<float>(barW), 0.0f, 1.0f);
         const int seg = static_cast<int>(frac * static_cast<float>(std::max(1, seek_.totalSegments() - 1)));
         if (seek_.isScrubbing() && seg == seek_.targetSegment()) {
             dispatchCommand(platform::UiCommand::Confirm);
         } else {
-            seek_.selectSegment(seg);
-            seekGate_.armAutoCommit();
-            if (thumbnails_) {
-                thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
-            }
+            scrubTimelineAtX(wx, w);
         }
+        return;
     }
+
+    // Phone & touch video tap zones:
+    // - Single tap anywhere: Pause / Resume (center is instant; sides wait 280ms for double-tap)
+    // - Double-tap Left (< 35%) / Right (> 65%): seek -10s / +10s (subsequent taps while scrubbing stack!)
+    constexpr float kDoubleTapWindowSec = 0.28f;
+    const float leftEdge = static_cast<float>(w) * 0.35f;
+    const float rightEdge = static_cast<float>(w) * 0.65f;
+    const int zone = (wx < leftEdge) ? -1 : ((wx > rightEdge) ? +1 : 0);
+
+    if (seek_.isScrubbing()) {
+        pendingTapTimer_ = 0.0f;
+        pendingTapZone_ = 0;
+        if (zone != 0) {
+            triggerTapSeek(zone);
+        } else {
+            handlePlayerCommand(platform::UiCommand::Confirm);
+        }
+        return;
+    }
+
+    if (zone == 0) {
+        pendingTapTimer_ = 0.0f;
+        pendingTapZone_ = 0;
+        handlePlayerCommand(platform::UiCommand::Confirm);
+        return;
+    }
+
+    if (pendingTapTimer_ > 0.0f && pendingTapZone_ == zone) {
+        pendingTapTimer_ = 0.0f;
+        pendingTapZone_ = 0;
+        triggerTapSeek(zone);
+    } else {
+        pendingTapZone_ = zone;
+        pendingTapTimer_ = kDoubleTapWindowSec;
+    }
+}
+
+void MovieBlastApp::handlePlayerPointer(const platform::PointerEvent& ptr) {
+    if (ptr.scrollY != 0 && overlay_ != PlayerOverlay::None) {
+        handlePlayerCommand(ptr.scrollY > 0 ? platform::UiCommand::Up : platform::UiCommand::Down);
+        return;
+    }
+    if (!ptr.leftClick) return;
+    const kit2d::Vec2 world = uiViewport_.unproject({ ptr.x, ptr.y });
+    handlePlayerTapAtWorld(world.x, world.y);
 }
 
 void MovieBlastApp::updateActiveSubtitleTexture() {
@@ -1973,18 +2875,27 @@ void MovieBlastApp::updateActiveSubtitleTexture() {
 
     const std::int64_t tMs = seek_.displayTimeMs();
     const std::string text = activeExtSub_->textAtMs(tMs);
-    if (text == lastRenderedSubtitleText_) {
+    const auto output = platform_.physicalOutputSize();
+    const float pixelScale = std::clamp(std::min(
+        static_cast<float>(output.x) / static_cast<float>(std::max(1, logicalW_)),
+        static_cast<float>(output.y) / static_cast<float>(std::max(1, logicalH_))), 1.0f, 4.0f);
+    const int maxW = std::max(280, logicalW_ - (isPhoneLayout() ? 32 : 160));
+    const float fontPx = isPhoneLayout() ? 24.0f : 38.0f;
+    if (text == lastRenderedSubtitleText_ && pixelScale == lastSubtitlePixelScale_ &&
+        maxW == lastSubtitleLogicalWidth_ && fontPx == lastSubtitleFontSize_) {
         return;
     }
     lastRenderedSubtitleText_ = text;
+    lastSubtitlePixelScale_ = pixelScale;
+    lastSubtitleLogicalWidth_ = maxW;
+    lastSubtitleFontSize_ = fontPx;
     if (text.empty()) {
         platform_.clearSubtitle();
         return;
     }
-    const auto outSize = platform_.outputSize();
-    const int maxW = std::max(320, (outSize.x > 0 ? outSize.x : kUiWidth) - 160);
-    const auto bmp = subtitles::renderSubtitleUtf8(text, maxW, 38.0f);
-    platform_.uploadSubtitle(bmp);
+    const auto bmp = subtitles::renderSubtitleUtf8(text,
+        static_cast<int>(std::lround(static_cast<float>(maxW) * pixelScale)), fontPx * pixelScale);
+    platform_.uploadSubtitle(bmp, pixelScale);
 }
 
 void MovieBlastApp::updateThumbnailTextureForActiveSegment() {
@@ -2002,10 +2913,27 @@ void MovieBlastApp::renderSingleFrame() {
 
 void MovieBlastApp::renderFrame() {
     auto& g = platform_.graphics();
-    const auto outSize = platform_.outputSize();
-    const int w = outSize.x > 0 ? outSize.x : kUiWidth;
-    const int h = outSize.y > 0 ? outSize.y : kUiHeight;
-    uiViewport_.update(w, h);
+
+    const auto desiredLogical = computeLogicalUiSize();
+    if (desiredLogical.x != logicalW_ || desiredLogical.y != logicalH_) {
+        logicalW_ = desiredLogical.x;
+        logicalH_ = desiredLogical.y;
+        uiViewport_ = kit2d::Viewport {
+            static_cast<float>(logicalW_),
+            static_cast<float>(logicalH_),
+            kit2d::Viewport::Fit
+        };
+    }
+    uiViewport_.update(logicalW_, logicalH_);
+
+    if (SDL_Renderer* r = platform_.sdlRenderer()) {
+        SDL_SetRenderLogicalPresentation(
+            r, logicalW_, logicalH_, SDL_LOGICAL_PRESENTATION_LETTERBOX
+        );
+    }
+
+    const int w = logicalW_;
+    const int h = logicalH_;
 
     g.setColor(0, 0, 0, 255);
     g.clear();
@@ -2020,51 +2948,77 @@ void MovieBlastApp::renderFrame() {
     }
 
     if (!statusBanner_.empty()) {
-        const int bw = std::min(w - 96, BitmapFont::measureWidth(statusBanner_, 2) + 40);
+        const int maxChars = std::max(24, (w - 48) / 12);
+        const std::string bannerText = truncateText(statusBanner_, static_cast<std::size_t>(maxChars));
+        const int bw = std::min(w - 24, BitmapFont::measureWidth(bannerText, 2) + 32);
         const int bx = (w - bw) / 2;
-        g.setColor(16, 18, 26, 230);
-        g.fillRect({ bx, 20, bw, 38 });
+        const int by = (screen_ == AppScreen::Browser && isPhoneLayout()) ? (h - 96) : 20;
+        g.setColor(16, 18, 26, 235);
+        g.fillRect({ bx, by, bw, 36 });
         g.setColor(229, 9, 20, 255);
-        g.drawRect({ bx, 20, bw, 38 });
-        BitmapFont::drawTextCentered(g, truncateText(statusBanner_, 80), w / 2, 32, 2, 245, 247, 250);
+        g.drawRect({ bx, by, bw, 36 });
+        BitmapFont::drawTextCentered(g, bannerText, w / 2, by + 11, 2, 245, 247, 250);
     }
 
     g.present();
 }
 
-bool MovieBlastApp::handleBrowserEncodingPillClick(const platform::PointerEvent& ptr) {
-    if (!ptr.leftClick || !browserView_ || addSourceModal_.open) return false;
+bool MovieBlastApp::handleBrowserEncodingPillTap(float wx, float wy) {
+    if (!browserView_ || addSourceModal_.open) return false;
     const auto& ctrl = browserView_->controller();
-    if (ctrl.isBusy() || ctrl.focusPane() == kitfs::ui::FocusPane::CredentialsModal) return false;
+    if (ctrl.isBusy() ||
+        ctrl.focusPane() == kitfs::ui::FocusPane::CredentialsModal ||
+        ctrl.focusPane() == kitfs::ui::FocusPane::ConflictModal ||
+        ctrl.focusPane() == kitfs::ui::FocusPane::ContextMenu) {
+        return false;
+    }
 
-    const auto outSize = platform_.outputSize();
-    const int w = outSize.x > 0 ? outSize.x : kUiWidth;
-    const kit2d::Rect pill { w - 274, 46, 250, 28 };
-    if (pointInRect(ptr.x, ptr.y, pill)) {
+    const kit2d::Rect pill = isPhoneLayout()
+        ? kit2d::Rect { logicalW_ - 116, 11, 104, 30 }
+        : kit2d::Rect { logicalW_ - 274, 46, 250, 28 };
+    if (pointInRect(wx, wy, pill)) {
         cycleFilenameEncoding(+1);
         return true;
     }
     return false;
 }
 
-void MovieBlastApp::renderBrowser(kit2d::Graphics& g, int w, int) {
+bool MovieBlastApp::handleBrowserEncodingPillClick(const platform::PointerEvent& ptr) {
+    if (!ptr.leftClick) return false;
+    const kit2d::Vec2 world = uiViewport_.unproject({ ptr.x, ptr.y });
+    return handleBrowserEncodingPillTap(world.x, world.y);
+}
+
+void MovieBlastApp::renderBrowser(kit2d::Graphics& g, int w, int h) {
     if (!browserView_) return;
-    spriteBatch_.setProjection(uiViewport_.getProjection());
+    kit2d::Viewport localVp {
+        static_cast<float>(w),
+        static_cast<float>(h),
+        kit2d::Viewport::Fit
+    };
+    localVp.update(w, h);
+    spriteBatch_.setProjection(localVp.getProjection());
     spriteBatch_.begin(g);
-    browserView_->render(spriteBatch_, kit2d::Rect { 0, 0, kUiWidth, kUiHeight });
+    browserView_->render(spriteBatch_, kit2d::Rect { 0, 0, w, h });
     spriteBatch_.end();
 
-    // Subtle clickable pill showing active KitFS default filename encoding (press E or click to cycle).
+    // Subtle clickable/tappable pill showing active KitFS default filename encoding.
     if (!addSourceModal_.open) {
         const auto& ctrl = browserView_->controller();
-        if (!ctrl.isBusy() && ctrl.focusPane() != kitfs::ui::FocusPane::CredentialsModal) {
+        if (!ctrl.isBusy() &&
+            ctrl.focusPane() != kitfs::ui::FocusPane::CredentialsModal &&
+            ctrl.focusPane() != kitfs::ui::FocusPane::ConflictModal &&
+            ctrl.focusPane() != kitfs::ui::FocusPane::ContextMenu) {
             std::string keyUpper(kitfs::textEncodingKey(selectedFsEncoding_));
             std::transform(keyUpper.begin(), keyUpper.end(), keyUpper.begin(), [](unsigned char c) {
                 return static_cast<char>(std::toupper(c));
             });
-            const std::string pillText = "ENC: " + keyUpper + " [E]";
-            const kit2d::Rect pill { w - 274, 46, 250, 28 };
-            g.setColor(26, 30, 42, 235);
+            const bool phone = isPhoneLayout();
+            const std::string pillText = phone ? ("ENC:" + keyUpper) : ("ENC: " + keyUpper + " [E]");
+            const kit2d::Rect pill = phone
+                ? kit2d::Rect { w - 116, 11, 104, 30 }
+                : kit2d::Rect { w - 274, 46, 250, 28 };
+            g.setColor(26, 30, 42, 238);
             g.fillRect(pill);
             g.setColor(selectedFsEncoding_ == kitfs::TextEncoding::Auto ? 66 : 229,
                        selectedFsEncoding_ == kitfs::TextEncoding::Auto ? 74 : 9,
@@ -2072,7 +3026,7 @@ void MovieBlastApp::renderBrowser(kit2d::Graphics& g, int w, int) {
                        255);
             g.drawRect(pill);
             BitmapFont::drawTextCentered(
-                g, pillText, pill.x + pill.width / 2, pill.y + 7, 2, 245, 247, 250
+                g, pillText, pill.x + pill.width / 2, pill.y + (phone ? 8 : 7), 2, 245, 247, 250
             );
         }
     }
@@ -2084,19 +3038,36 @@ void MovieBlastApp::renderAddSourceModal(kit2d::Graphics& g, int w, int h) {
 
     const auto& proto = kSourceProtos[static_cast<std::size_t>(addSourceModal_.protocolIndex)];
     const int fieldRows = proto.isRemote ? (proto.isSmb ? 8 : 7) : 3;
-    const int mw = 820;
-    const int baseH = 160 + fieldRows * 44;
-    const int mh = addSourceModal_.oskOpen ? (baseH + 186) : baseH;
+    const int mw = std::min(820, w - 24);
+    const int rowPitch = (w < 600) ? 40 : 44;
+    const int baseH = 152 + fieldRows * rowPitch;
+    const int mh = addSourceModal_.oskOpen ? (baseH + 178) : baseH;
     const int mx = (w - mw) / 2;
-    const int my = std::max(16, (h - mh) / 2);
+    const int my = std::max(12, (h - mh) / 2);
+    const int labelW = (w < 600) ? 116 : 220;
+    const int maxValChars = std::max(14, (mw - labelW - 36) / 12);
     drawPanel(g, { mx, my, mw, mh }, true);
 
-    BitmapFont::drawText(g, "ADD SMB / WEBDAVS / FTP / LOCAL SOURCE", mx + 28, my + 18, 3, 229, 9, 20);
     BitmapFont::drawText(
         g,
-        "TYPE DIRECTLY OR PRESS OK FOR ON-SCREEN KEYBOARD (BLANK USER = GUEST/PROMPT)",
-        mx + 28,
-        my + 52,
+        (w < 600) ? "ADD NETWORK SOURCE" : "ADD SMB / WEBDAVS / FTP / LOCAL SOURCE",
+        mx + 18,
+        my + 16,
+        (w < 600) ? 2 : 3,
+        229,
+        9,
+        20
+    );
+    BitmapFont::drawText(
+        g,
+        truncateText(
+            isPhoneLayout()
+                ? "TAP FIELDS TO EDIT  |  BLANK USER = GUEST"
+                : "TYPE DIRECTLY OR PRESS OK FOR ON-SCREEN KEYBOARD",
+            static_cast<std::size_t>(std::max(24, (mw - 36) / 12))
+        ),
+        mx + 18,
+        my + (w < 600 ? 44 : 50),
         2,
         156,
         164,
@@ -2106,8 +3077,8 @@ void MovieBlastApp::renderAddSourceModal(kit2d::Graphics& g, int w, int h) {
     auto drawField = [&](int fy, const char* name, const std::string& val, bool isPlaceholder,
                          AddSourceModalState::Field field) {
         const bool focused = !addSourceModal_.oskOpen && addSourceModal_.focusedField == field;
-        BitmapFont::drawText(g, name, mx + 28, fy + 10, 2, 186, 194, 208);
-        const kit2d::Rect box { mx + 220, fy, mw - 248, 36 };
+        BitmapFont::drawText(g, name, mx + 18, fy + 10, 2, 186, 194, 208);
+        const kit2d::Rect box { mx + labelW, fy, mw - labelW - 18, rowPitch - 6 };
         drawPanel(g, box, focused);
         std::string display = val;
         if (focused && field != AddSourceModalState::Field::Protocol &&
@@ -2116,42 +3087,45 @@ void MovieBlastApp::renderAddSourceModal(kit2d::Graphics& g, int w, int h) {
             display = isPlaceholder ? "_" : (display + "_");
         }
         const std::uint8_t c = (isPlaceholder && !focused) ? 136 : 245;
-        BitmapFont::drawText(g, truncateText(display, 44), box.x + 12, box.y + 11, 2, c, c, c);
+        BitmapFont::drawText(
+            g, truncateText(display, static_cast<std::size_t>(maxValChars)),
+            box.x + 10, box.y + 10, 2, c, c, c
+        );
     };
 
-    int fy = my + 84;
+    int fy = my + 78;
     drawField(fy, "PROTOCOL", std::string("< ") + proto.displayName + " >", false, AddSourceModalState::Field::Protocol);
-    fy += 44;
-    drawField(fy, "LABEL (OPT)", addSourceModal_.label.empty() ? "MOVIE NAS" : addSourceModal_.label, addSourceModal_.label.empty(), AddSourceModalState::Field::Label);
-    fy += 44;
-    drawField(fy, proto.isSmb ? "SERVER/SHARE" : (proto.isRemote ? "HOST / PATH" : "LOCAL PATH"),
+    fy += rowPitch;
+    drawField(fy, (w < 600) ? "LABEL" : "LABEL (OPT)", addSourceModal_.label.empty() ? "MOVIE NAS" : addSourceModal_.label, addSourceModal_.label.empty(), AddSourceModalState::Field::Label);
+    fy += rowPitch;
+    drawField(fy, proto.isSmb ? ((w < 600) ? "HOST/SHR" : "SERVER/SHARE") : (proto.isRemote ? "HOST/DIR" : "PATH"),
         addSourceModal_.location.empty() ? proto.placeholder : addSourceModal_.location,
         addSourceModal_.location.empty(), AddSourceModalState::Field::Location);
-    fy += 44;
+    fy += rowPitch;
 
     if (proto.isRemote) {
-        drawField(fy, "USER (OPT)", addSourceModal_.username.empty() ? "(GUEST OR PROMPT)" : addSourceModal_.username,
+        drawField(fy, (w < 600) ? "USER" : "USER (OPT)", addSourceModal_.username.empty() ? "(GUEST)" : addSourceModal_.username,
             addSourceModal_.username.empty(), AddSourceModalState::Field::Username);
-        fy += 44;
+        fy += rowPitch;
         const std::string masked(addSourceModal_.password.size(), '*');
-        drawField(fy, "PASS (OPT)", masked.empty() ? "(OPTIONAL)" : masked, masked.empty(), AddSourceModalState::Field::Password);
-        fy += 44;
+        drawField(fy, (w < 600) ? "PASS" : "PASS (OPT)", masked.empty() ? "(OPT)" : masked, masked.empty(), AddSourceModalState::Field::Password);
+        fy += rowPitch;
         if (proto.isSmb) {
-            drawField(fy, "DOMAIN (OPT)", addSourceModal_.domain.empty() ? "(OPTIONAL WORKGROUP)" : addSourceModal_.domain,
+            drawField(fy, "DOMAIN", addSourceModal_.domain.empty() ? "(OPT)" : addSourceModal_.domain,
                 addSourceModal_.domain.empty(), AddSourceModalState::Field::Domain);
-            fy += 44;
+            fy += rowPitch;
         }
         drawField(
             fy,
-            "SAVE LOGIN",
-            addSourceModal_.saveCredentials ? "[ON]  AUTO-RECONNECT NEXT LAUNCH" : "[OFF] SESSION ONLY",
+            (w < 600) ? "SAVE" : "SAVE LOGIN",
+            addSourceModal_.saveCredentials ? "[ON] AUTO-RECONNECT" : "[OFF] SESSION ONLY",
             false,
             AddSourceModalState::Field::SaveCredentials
         );
-        fy += 44;
+        fy += rowPitch;
         std::string encVal;
         if (addSourceModal_.filenameEncodingIndex == 0) {
-            encVal = "< APP DEFAULT (" + std::string(kitfs::textEncodingDisplayName(selectedFsEncoding_)) + ") >";
+            encVal = "< DEFAULT (" + std::string(kitfs::textEncodingKey(selectedFsEncoding_)) + ") >";
         } else {
             const auto& encs = kitfs::supportedTextEncodings();
             const std::size_t idx = static_cast<std::size_t>(addSourceModal_.filenameEncodingIndex - 1);
@@ -2159,44 +3133,44 @@ void MovieBlastApp::renderAddSourceModal(kit2d::Graphics& g, int w, int h) {
                 idx < encs.size() ? encs[idx].encoding : kitfs::TextEncoding::Auto
             )) + " >";
         }
-        drawField(fy, "FILENAME ENC", encVal, false, AddSourceModalState::Field::FilenameEncoding);
-        fy += 44;
+        drawField(fy, (w < 600) ? "ENCODING" : "FILENAME ENC", encVal, false, AddSourceModalState::Field::FilenameEncoding);
+        fy += rowPitch;
     }
 
-    const int btnY = fy + 10;
-    const int btnW = (mw - 76) / 2;
+    const int btnY = fy + 8;
+    const int btnW = (mw - 52) / 2;
     const bool subFocus = !addSourceModal_.oskOpen && addSourceModal_.focusedField == AddSourceModalState::Field::Submit;
     const bool canFocus = !addSourceModal_.oskOpen && addSourceModal_.focusedField == AddSourceModalState::Field::Cancel;
-    drawPanel(g, { mx + 28, btnY, btnW, 44 }, subFocus, subFocus);
-    BitmapFont::drawTextCentered(g, "ADD & BROWSE", mx + 28 + btnW / 2, btnY + 14, 2, 245, 247, 250);
-    drawPanel(g, { mx + 48 + btnW, btnY, btnW, 44 }, canFocus);
-    BitmapFont::drawTextCentered(g, "CANCEL", mx + 48 + btnW + btnW / 2, btnY + 14, 2, 245, 247, 250);
+    drawPanel(g, { mx + 18, btnY, btnW, 42 }, subFocus, subFocus);
+    BitmapFont::drawTextCentered(g, "ADD & BROWSE", mx + 18 + btnW / 2, btnY + 14, 2, 245, 247, 250);
+    drawPanel(g, { mx + 34 + btnW, btnY, btnW, 42 }, canFocus);
+    BitmapFont::drawTextCentered(g, "CANCEL", mx + 34 + btnW + btnW / 2, btnY + 14, 2, 245, 247, 250);
 
     if (addSourceModal_.oskOpen) {
         const auto& rows = kitfs::ui::BrowserController::oskRows(addSourceModal_.oskUpper);
-        const int oskY = btnY + 56;
-        const int keyH = 30;
-        const int keyGap = 4;
+        const int oskY = btnY + 52;
+        constexpr int keyH = 28;
+        constexpr int keyGap = 4;
         for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
             const auto& rowStr = rows[static_cast<std::size_t>(r)];
             const int cols = static_cast<int>(rowStr.size());
-            const int keyW = (mw - 56 - keyGap * (cols - 1)) / cols;
+            const int keyW = (mw - 36 - keyGap * (cols - 1)) / cols;
             for (int c = 0; c < cols; ++c) {
                 const bool kf = (addSourceModal_.oskRow == r && addSourceModal_.oskCol == c);
-                const kit2d::Rect kr { mx + 28 + c * (keyW + keyGap), oskY + r * (keyH + keyGap), keyW, keyH };
+                const kit2d::Rect kr { mx + 18 + c * (keyW + keyGap), oskY + r * (keyH + keyGap), keyW, keyH };
                 drawPanel(g, kr, kf, kf);
-                BitmapFont::drawTextCentered(g, std::string(1, rowStr[static_cast<std::size_t>(c)]), kr.x + kr.width / 2, kr.y + 8, 2, 245, 247, 250);
+                BitmapFont::drawTextCentered(g, std::string(1, rowStr[static_cast<std::size_t>(c)]), kr.x + kr.width / 2, kr.y + 7, 2, 245, 247, 250);
             }
         }
         constexpr std::array<const char*, 4> utils { "SHIFT", "SPACE", "BKSP", "DONE" };
         const int utilRow = static_cast<int>(rows.size());
-        const int utilW = (mw - 56 - keyGap * 3) / 4;
+        const int utilW = (mw - 36 - keyGap * 3) / 4;
         const int utilY = oskY + utilRow * (keyH + keyGap);
         for (int c = 0; c < 4; ++c) {
             const bool kf = (addSourceModal_.oskRow == utilRow && addSourceModal_.oskCol == c);
-            const kit2d::Rect kr { mx + 28 + c * (utilW + keyGap), utilY, utilW, keyH };
+            const kit2d::Rect kr { mx + 18 + c * (utilW + keyGap), utilY, utilW, keyH };
             drawPanel(g, kr, kf, kf);
-            BitmapFont::drawTextCentered(g, utils[static_cast<std::size_t>(c)], kr.x + kr.width / 2, utilY + 8, 2, 245, 247, 250);
+            BitmapFont::drawTextCentered(g, utils[static_cast<std::size_t>(c)], kr.x + kr.width / 2, utilY + 7, 2, 245, 247, 250);
         }
     }
 }
@@ -2222,6 +3196,31 @@ void MovieBlastApp::renderPlayer(kit2d::Graphics& g, int w, int h) {
         overlay_ != PlayerOverlay::None ||
         (engine_ && engine_->state() == media::PlaybackState::Paused);
 
+    // 1.5 Visual tap-seek zone ripple feedback on Left / Right side of screen
+    if (seekTapRippleTimer_ > 0.0f && seekTapRippleDir_ != 0 && overlay_ == PlayerOverlay::None) {
+        const float alpha01 = std::clamp(seekTapRippleTimer_ / 0.75f, 0.0f, 1.0f);
+        const int zoneW = std::max(120, static_cast<int>(static_cast<float>(w) * 0.30f));
+        const int zoneX = (seekTapRippleDir_ < 0) ? 0 : (w - zoneW);
+        const auto bgAlpha = static_cast<std::uint8_t>(std::lround(72.0f * alpha01));
+        g.setColor(229, 9, 20, bgAlpha);
+        g.fillRect({ zoneX, 72, zoneW, std::max(80, h - 208) });
+
+        const std::string deltaText = seek_.isScrubbing()
+            ? core::SegmentSeekController::formatSignedDelta(seek_.scrubDeltaMs())
+            : (seekTapRippleDir_ < 0 ? "-10s" : "+10s");
+        const std::string pillLabel = (seekTapRippleDir_ < 0)
+            ? ("<< " + deltaText)
+            : (deltaText + " >>");
+        const int pillW = std::min(zoneW - 16, BitmapFont::measureWidth(pillLabel, 2) + 28);
+        const int pillX = zoneX + (zoneW - pillW) / 2;
+        const int pillY = h / 2 - 22;
+        g.setColor(16, 18, 26, static_cast<std::uint8_t>(std::lround(220.0f * alpha01)));
+        g.fillRect({ pillX, pillY, pillW, 44 });
+        g.setColor(229, 9, 20, static_cast<std::uint8_t>(std::lround(255.0f * alpha01)));
+        g.drawRect({ pillX, pillY, pillW, 44 });
+        BitmapFont::drawTextCentered(g, pillLabel, pillX + pillW / 2, pillY + 15, 2, 245, 247, 250);
+    }
+
     // 2. Crisp Unicode subtitle texture (lifted cleanly above HUD when HUD is visible)
     if (platform_.hasSubtitle()) {
         const int subBottomY = seek_.isScrubbing()
@@ -2246,19 +3245,40 @@ void MovieBlastApp::renderPlayer(kit2d::Graphics& g, int w, int h) {
 }
 
 void MovieBlastApp::renderPlayerHud(kit2d::Graphics& g, int w, int h) {
-    // Subtle top bar
-    g.setColor(8, 10, 15, 185);
-    g.fillRect({ 0, 0, w, 68 });
-    const std::string badge(kitfs::protocolBadge(activeVideoProtocol_));
-    const int badgeW = BitmapFont::measureWidth(badge, 2) + 18;
-    g.setColor(229, 9, 20, 235);
-    g.fillRect({ 48, 20, badgeW, 28 });
-    BitmapFont::drawText(g, badge, 57, 27, 2, 245, 247, 250);
+    const bool narrow = (w < 680);
+    const bool phone = isPhoneLayout();
+    const int topPad = narrow ? 14 : 48;
 
+    // Subtle top bar
+    g.setColor(8, 10, 15, 195);
+    g.fillRect({ 0, 0, w, 68 });
+
+    // Top-left touch/click < BACK button (Phone & Desktop)
+    const kit2d::Rect backBtn { topPad, 16, 98, 36 };
+    drawPanel(g, backBtn, false);
+    BitmapFont::drawTextCentered(g, "< BACK", backBtn.x + backBtn.width / 2, backBtn.y + 11, 2, 245, 247, 250);
+
+    // Top-right touch/click MENU button (opens Subtitles / Audio / Settings overlay)
+    const kit2d::Rect menuBtn { w - topPad - 104, 16, 104, 36 };
+    drawPanel(g, menuBtn, false);
+    BitmapFont::drawTextCentered(g, "MENU", menuBtn.x + menuBtn.width / 2, menuBtn.y + 11, 2, 245, 247, 250);
+
+    int titleLeft = backBtn.x + backBtn.width + 12;
+    if (!narrow) {
+        const std::string badge(kitfs::protocolBadge(activeVideoProtocol_));
+        const int badgeW = BitmapFont::measureWidth(badge, 2) + 18;
+        g.setColor(229, 9, 20, 235);
+        g.fillRect({ titleLeft, 20, badgeW, 28 });
+        BitmapFont::drawText(g, badge, titleLeft + 9, 27, 2, 245, 247, 250);
+        titleLeft += badgeW + 12;
+    }
+
+    const int titleAvailW = std::max(40, menuBtn.x - 12 - titleLeft);
+    const std::size_t maxTitleChars = static_cast<std::size_t>(std::max(8, titleAvailW / 12));
     BitmapFont::drawText(
         g,
-        truncateText(activeVideoTitle_, 56),
-        62 + badgeW,
+        truncateText(activeVideoTitle_, maxTitleChars),
+        titleLeft,
         26,
         2,
         245,
@@ -2274,34 +3294,42 @@ void MovieBlastApp::renderPlayerHud(kit2d::Graphics& g, int w, int h) {
         return std::to_string(stepSec) + "S";
     };
 
-    std::string rightStatus;
-    if (seek_.isScrubbing()) {
-        if (seekGate_.isAnyHeld()) {
-            const std::string dirArrow = seekGate_.activeDirection() >= 0 ? ">> " : "<< ";
-            rightStatus = "SEEKING " + dirArrow + formatStepSpeedLabel(seekGate_.currentStepSegments()) + "/STEP";
-        } else {
-            rightStatus = "JUMPING TO " + core::SegmentSeekController::formatTimestamp(seek_.targetTimeMs()) + "...";
+    if (!narrow) {
+        std::string rightStatus;
+        if (seek_.isScrubbing()) {
+            if (cecScrubbing_) {
+                rightStatus = "CEC NEXT: " + formatStepSpeedLabel(cecStepper_.nextStep(SDL_GetTicks())) + "  |  OK TO JUMP";
+            } else if (seekGate_.isAnyHeld()) {
+                const std::string dirArrow = seekGate_.activeDirection() >= 0 ? ">> " : "<< ";
+                rightStatus = "SEEKING " + dirArrow + formatStepSpeedLabel(seekGate_.currentStepSegments()) + "/STEP";
+            } else {
+                rightStatus = "JUMPING TO " + core::SegmentSeekController::formatTimestamp(seek_.targetTimeMs()) + "...";
+            }
+        } else if (engine_ && engine_->state() == media::PlaybackState::Paused) {
+            rightStatus = "PAUSED";
+        } else if (showSubtitles_ && activeExtSub_.has_value()) {
+            rightStatus = "SUB: " + std::string(subtitles::encodingDisplayName(activeExtSub_->resolvedEncoding));
+        } else if (!showSubtitles_) {
+            rightStatus = "SUB: OFF";
         }
-    } else if (engine_ && engine_->state() == media::PlaybackState::Paused) {
-        rightStatus = "PAUSED";
-    } else if (showSubtitles_ && activeExtSub_.has_value()) {
-        rightStatus = "SUB: " + std::string(subtitles::encodingDisplayName(activeExtSub_->resolvedEncoding));
-    } else if (!showSubtitles_) {
-        rightStatus = "SUB: OFF";
-    }
-    if (!rightStatus.empty()) {
-        const int rw = BitmapFont::measureWidth(rightStatus, 2);
-        BitmapFont::drawText(g, rightStatus, w - 48 - rw, 26, 2, 186, 194, 208);
+        if (!rightStatus.empty()) {
+            const int rw = BitmapFont::measureWidth(rightStatus, 2);
+            const int statusX = menuBtn.x - 16 - rw;
+            if (statusX > titleLeft + 160) {
+                BitmapFont::drawText(g, rightStatus, statusX, 26, 2, 186, 194, 208);
+            }
+        }
     }
 
     // Subtle bottom HUD bar
     g.setColor(8, 10, 15, 205);
     g.fillRect({ 0, h - 134, w, 134 });
 
-    const int barX = 64;
-    const int barW = w - 128;
+    const int padX = narrow ? 20 : 64;
+    const int barX = padX;
+    const int barW = std::max(80, w - padX * 2);
     const int barY = h - 86;
-    const int barH = 10;
+    const int barH = phone ? 12 : 10;
 
     // Track background
     g.setColor(64, 70, 84, 230);
@@ -2312,16 +3340,6 @@ void MovieBlastApp::renderPlayerHud(kit2d::Graphics& g, int w, int h) {
     g.setColor(229, 9, 20, 255);
     g.fillRect({ barX, barY, playedW, barH });
 
-    // Subtle 10-second segment ticks (draw up to ~120 evenly spaced ticks so long films stay clean)
-    const int totalSegs = seek_.totalSegments();
-    const int tickStride = std::max(1, totalSegs / 120);
-    g.setColor(18, 20, 26, 175);
-    for (int s = tickStride; s < totalSegs; s += tickStride) {
-        const float frac = static_cast<float>(s) / static_cast<float>(std::max(1, totalSegs - 1));
-        const int tx = barX + static_cast<int>(frac * static_cast<float>(barW));
-        g.fillRect({ tx, barY, 1, barH });
-    }
-
     // Active playhead / scrub marker
     const float activeFrac = seek_.isScrubbing() ? seek_.targetFraction() : seek_.playbackFraction();
     const int markerX = barX + static_cast<int>(activeFrac * static_cast<float>(barW));
@@ -2330,9 +3348,9 @@ void MovieBlastApp::renderPlayerHud(kit2d::Graphics& g, int w, int h) {
 
     // Floating 10-second preview thumbnail card whenever scrubbing!
     if (seek_.isScrubbing()) {
-        const int cardW = 256;
+        const int cardW = std::min(256, w - 32);
         const int cardH = 186;
-        const int cardX = std::clamp(markerX - cardW / 2, 40, w - cardW - 40);
+        const int cardX = std::clamp(markerX - cardW / 2, 16, std::max(16, w - cardW - 16));
         const int cardY = barY - cardH - 18;
 
         drawPanel(g, { cardX, cardY, cardW, cardH }, true);
@@ -2359,9 +3377,11 @@ void MovieBlastApp::renderPlayerHud(kit2d::Graphics& g, int w, int h) {
             );
         }
 
-        if (seekGate_.isAnyHeld() && seekGate_.currentStepSegments() > 1) {
-            const std::string spd = (seekGate_.activeDirection() >= 0 ? ">> " : "<< ") +
-                formatStepSpeedLabel(seekGate_.currentStepSegments());
+        if (cecScrubbing_ || (seekGate_.isAnyHeld() && seekGate_.currentStepSegments() > 1)) {
+            const std::string spd = cecScrubbing_
+                ? "NEXT " + formatStepSpeedLabel(cecStepper_.nextStep(SDL_GetTicks()))
+                : (seekGate_.activeDirection() >= 0 ? ">> " : "<< ") +
+                    formatStepSpeedLabel(seekGate_.currentStepSegments());
             const int sw = BitmapFont::measureWidth(spd, 2) + 14;
             g.setColor(229, 9, 20, 230);
             g.fillRect({ thumbX + thumbW - sw - 6, thumbY + 6, sw, 24 });
@@ -2383,26 +3403,39 @@ void MovieBlastApp::renderPlayerHud(kit2d::Graphics& g, int w, int h) {
     BitmapFont::drawText(g, durLabel, barX + barW - durW, barY + 22, 2, 186, 194, 208);
 
     // Simple 1-line controls legend
-    const char* hint = seek_.isScrubbing()
-        ? "HOLD LEFT/RIGHT: ACCELERATE SEEK   |   RELEASE: JUMP AUTOMATICALLY   |   BACK: CANCEL"
-        : "LEFT/RIGHT: 10S SEEK   |   OK: PAUSE   |   UP: SETTINGS (SUBS & AUDIO)   |   BACK: FILES";
-    BitmapFont::drawTextCentered(g, hint, w / 2, h - 32, 2, 156, 164, 178);
+    const char* hint = cecScrubbing_ && seek_.isScrubbing()
+        ? (narrow ? "L/R: SEEK  |  OK: JUMP  |  BACK: CANCEL"
+                  : "FAST CLICKS: BIGGER STEPS  |  PAUSE/REVERSE: 10S  |  OK: JUMP  |  BACK: CANCEL")
+        : phone
+        ? (seek_.isScrubbing()
+            ? "TAP/HOLD SIDES: SEEK  |  RELEASE: JUMP"
+            : "DOUBLE-TAP SIDES: -10S/+10S  |  TAP: PAUSE/PLAY")
+        : (seek_.isScrubbing()
+            ? "HOLD LEFT/RIGHT: ACCELERATE SEEK   |   RELEASE: JUMP AUTOMATICALLY   |   BACK: CANCEL"
+            : "LEFT/RIGHT: 10S SEEK   |   OK: PAUSE   |   UP: SETTINGS (SUBS & AUDIO)   |   BACK: FILES");
+    const std::size_t hintMax = static_cast<std::size_t>(std::max(24, (w - 24) / 12));
+    BitmapFont::drawTextCentered(g, truncateText(hint, hintMax), w / 2, h - 32, 2, 156, 164, 178);
 }
 
 void MovieBlastApp::renderSettingsOverlay(kit2d::Graphics& g, int w, int h) {
-    constexpr int kRows = 5;
-    const int pw = 740;
-    const int ph = 132 + kRows * 52;
+    constexpr int kRows = kSettingsRows;
+    const int rowPitch = settingsRowPitch(h);
+    const int pw = std::min(740, w - 28);
+    const int ph = 132 + kRows * rowPitch;
     const int px = (w - pw) / 2;
     const int py = (h - ph) / 2;
+    const bool narrow = (pw < 560);
     drawPanel(g, { px, py, pw, ph }, true);
 
-    BitmapFont::drawText(g, "PLAYBACK SETTINGS", px + 24, py + 20, 3, 229, 9, 20);
+    BitmapFont::drawText(g, "PLAYBACK SETTINGS", px + 18, py + 20, narrow ? 2 : 3, 229, 9, 20);
     BitmapFont::drawText(
         g,
-        "TOGGLE SUBTITLES, PICK SUBTITLE OR AUDIO STREAMS, AND SWITCH LOCALE LIVE",
-        px + 24,
-        py + 54,
+        truncateText(
+            narrow ? "TAP A ROW TO TOGGLE OR CHOOSE" : "SUBTITLES, AUDIO, ENCODING AND PLAYBACK COMPATIBILITY",
+            static_cast<std::size_t>(std::max(20, (pw - 36) / 12))
+        ),
+        px + 18,
+        py + 52,
         2,
         156,
         164,
@@ -2411,6 +3444,7 @@ void MovieBlastApp::renderSettingsOverlay(kit2d::Graphics& g, int w, int h) {
 
     const int subTrackCount = std::max(0, static_cast<int>(subtitleChoices_.size()) - 1);
     const int audioCount = static_cast<int>(selectableAudioTracks().size());
+    const std::size_t valMaxChars = narrow ? 14u : 28u;
 
     struct MenuRow {
         std::string title;
@@ -2419,28 +3453,38 @@ void MovieBlastApp::renderSettingsOverlay(kit2d::Graphics& g, int w, int h) {
     };
     const std::array<MenuRow, kRows> rows { {
         {
-            "SHOW SUBTITLES",
+            narrow ? "SHOW SUBS" : "SHOW SUBTITLES",
             showSubtitles_ ? "[ ON ]" : "[ OFF ]",
             showSubtitles_
         },
         {
             "SUBTITLES (" + std::to_string(subTrackCount) + ")",
-            truncateText(activeSubtitleSummary(), 28) + "  >",
+            truncateText(activeSubtitleSummary(), valMaxChars) + " >",
             false
         },
         {
-            "SUBTITLE ENCODING",
-            "< " + std::string(subtitles::encodingDisplayName(selectedSubEncoding_)) + " >",
+            narrow ? "SUB ENCODING" : "SUBTITLE ENCODING",
+            "< " + truncateText(subtitles::encodingDisplayName(selectedSubEncoding_), valMaxChars) + " >",
             false
         },
         {
-            "AUDIO STREAMS (" + std::to_string(audioCount) + ")",
-            truncateText(activeAudioSummary(), 28) + "  >",
+            "AUDIO (" + std::to_string(audioCount) + ")",
+            truncateText(activeAudioSummary(), valMaxChars) + " >",
             false
         },
         {
-            "FILENAME ENCODING",
-            "< " + std::string(kitfs::textEncodingDisplayName(selectedFsEncoding_)) + " >",
+            narrow ? "FILE ENCODING" : "FILENAME ENCODING",
+            "< " + truncateText(kitfs::textEncodingDisplayName(selectedFsEncoding_), valMaxChars) + " >",
+            false
+        },
+        {
+            "PLAYBACK MODE",
+            "< " + std::string(core::playbackModeDisplayName(selectedPlaybackMode_)) + " >",
+            false
+        },
+        {
+            "REMOTE SEEK",
+            "< " + std::string(core::remoteSeekModeDisplayName(config_->remoteSeekMode())) + " >",
             false
         }
     } };
@@ -2448,8 +3492,8 @@ void MovieBlastApp::renderSettingsOverlay(kit2d::Graphics& g, int w, int h) {
     int y = py + 84;
     for (int i = 0; i < kRows; ++i) {
         const bool focused = (settingsOverlayIndex_ == i);
-        drawPanel(g, { px + 24, y, pw - 48, 44 }, focused, focused);
-        BitmapFont::drawText(g, rows[static_cast<std::size_t>(i)].title, px + 38, y + 15, 2, 245, 247, 250);
+        drawPanel(g, { px + 18, y, pw - 36, rowPitch - 8 }, focused, focused);
+        BitmapFont::drawText(g, rows[static_cast<std::size_t>(i)].title, px + 30, y + 15, 2, 245, 247, 250);
 
         const std::string& val = rows[static_cast<std::size_t>(i)].value;
         const int vw = BitmapFont::measureWidth(val, 2);
@@ -2457,19 +3501,22 @@ void MovieBlastApp::renderSettingsOverlay(kit2d::Graphics& g, int w, int h) {
         BitmapFont::drawText(
             g,
             val,
-            px + pw - 38 - vw,
+            px + pw - 30 - vw,
             y + 15,
             2,
             greenVal ? 74 : 245,
             greenVal ? 222 : 247,
             greenVal ? 128 : 250
         );
-        y += 52;
+        y += rowPitch;
     }
 
+    const char* footer = narrow
+        ? "TAP OUTSIDE OR BACK TO CLOSE"
+        : "UP/DOWN: MOVE   |   OK/RIGHT: TOGGLE OR OPEN   |   LEFT/RIGHT: ENCODING   |   BACK: CLOSE";
     BitmapFont::drawTextCentered(
         g,
-        "UP/DOWN: MOVE   |   OK/RIGHT: TOGGLE OR OPEN   |   LEFT/RIGHT: ENCODING   |   BACK: CLOSE",
+        truncateText(footer, static_cast<std::size_t>(std::max(20, (pw - 24) / 12))),
         px + pw / 2,
         py + ph - 26,
         2,
@@ -2483,32 +3530,37 @@ void MovieBlastApp::renderSubtitleOverlay(kit2d::Graphics& g, int w, int h) {
     const int total = static_cast<int>(subtitleChoices_.size());
     constexpr int kMaxVisible = 7;
     const int visible = std::max(1, std::min(total, kMaxVisible));
-    const int pw = 740;
+    const int pw = std::min(740, w - 28);
     const int ph = 132 + visible * 48;
     const int px = (w - pw) / 2;
     const int py = (h - ph) / 2;
+    const bool narrow = (pw < 560);
     drawPanel(g, { px, py, pw, ph }, true);
 
     const std::string title = (returnToSettingsFromSubmenu_ ? "< SUBTITLES (" : "SUBTITLES (") +
         std::to_string(std::max(0, total - 1)) + ")";
-    BitmapFont::drawText(g, title, px + 24, py + 20, 3, 229, 9, 20);
+    BitmapFont::drawText(g, title, px + 18, py + 20, narrow ? 2 : 3, 229, 9, 20);
 
     std::string subInfo = showSubtitles_
-        ? ("SHOW SUBTITLES: ON  |  LOCALE: " + std::string(subtitles::encodingDisplayName(selectedSubEncoding_)))
-        : "SHOW SUBTITLES: OFF  (SELECTING A TRACK TURNS SUBTITLES ON)";
+        ? ("SUBS: ON  |  " + std::string(subtitles::encodingDisplayName(selectedSubEncoding_)))
+        : "SUBS: OFF  (TAP TRACK TO ENABLE)";
     if (total > kMaxVisible) {
         subInfo += "  [" + std::to_string(subtitleOverlayScroll_ + 1) + "-" +
             std::to_string(std::min(total, subtitleOverlayScroll_ + kMaxVisible)) +
             "/" + std::to_string(total) + "]";
     }
-    BitmapFont::drawText(g, truncateText(subInfo, 68), px + 24, py + 54, 2, 156, 164, 178);
+    BitmapFont::drawText(
+        g, truncateText(subInfo, static_cast<std::size_t>(std::max(20, (pw - 36) / 12))),
+        px + 18, py + 52, 2, 156, 164, 178
+    );
 
+    const std::size_t rowChars = static_cast<std::size_t>(std::max(16, (pw - 64) / 12));
     int y = py + 84;
     for (int i = 0; i < visible && (subtitleOverlayScroll_ + i) < total; ++i) {
         const int idx = subtitleOverlayScroll_ + i;
         const auto& c = subtitleChoices_[static_cast<std::size_t>(idx)];
         const bool focused = (subtitleOverlayIndex_ == idx);
-        drawPanel(g, { px + 24, y, pw - 48, 40 }, focused, focused);
+        drawPanel(g, { px + 18, y, pw - 36, 40 }, focused, focused);
         const bool active =
             (c.kind == SubtitleChoice::Kind::ExternalSidecar &&
              activeExtSub_.has_value() && activeExtSub_->sourceUri == c.uri) ||
@@ -2516,15 +3568,18 @@ void MovieBlastApp::renderSubtitleOverlay(kit2d::Graphics& g, int w, int h) {
              ((engine_ && engine_->currentEmbeddedSubtitleTrack() == c.embeddedTrackId) ||
               selectedEmbeddedSubTrackId_ == c.embeddedTrackId));
         const std::string label = (active ? "* " : "  ") + c.label;
-        BitmapFont::drawText(g, truncateText(label, 56), px + 38, y + 13, 2, 245, 247, 250);
+        BitmapFont::drawText(g, truncateText(label, rowChars), px + 30, y + 13, 2, 245, 247, 250);
         y += 48;
     }
 
+    const char* footer = narrow
+        ? "TAP TO SELECT   |   TAP HEADER/BACK: RETURN"
+        : (returnToSettingsFromSubmenu_
+            ? "UP/DOWN: CHOOSE SUBTITLE   |   OK: SELECT   |   LEFT/BACK: SETTINGS"
+            : "UP/DOWN: CHOOSE SUBTITLE   |   OK: SELECT   |   BACK: CLOSE");
     BitmapFont::drawTextCentered(
         g,
-        returnToSettingsFromSubmenu_
-            ? "UP/DOWN: CHOOSE SUBTITLE   |   OK: SELECT   |   LEFT/BACK: SETTINGS"
-            : "UP/DOWN: CHOOSE SUBTITLE   |   OK: SELECT   |   BACK: CLOSE",
+        truncateText(footer, static_cast<std::size_t>(std::max(20, (pw - 24) / 12))),
         px + pw / 2,
         py + ph - 26,
         2,
@@ -2540,44 +3595,52 @@ void MovieBlastApp::renderAudioOverlay(kit2d::Graphics& g, int w, int h) {
     const int total = static_cast<int>(tracks.size());
     constexpr int kMaxVisible = 7;
     const int visible = std::max(1, std::min(total, kMaxVisible));
-    const int pw = 700;
+    const int pw = std::min(700, w - 28);
     const int ph = 132 + visible * 48;
     const int px = (w - pw) / 2;
     const int py = (h - ph) / 2;
+    const bool narrow = (pw < 560);
     drawPanel(g, { px, py, pw, ph }, true);
 
-    const std::string title = (returnToSettingsFromSubmenu_ ? "< AUDIO STREAMS (" : "AUDIO STREAMS (") +
+    const std::string title = (returnToSettingsFromSubmenu_ ? "< AUDIO (" : "AUDIO (") +
         std::to_string(total) + ")";
-    BitmapFont::drawText(g, title, px + 24, py + 20, 3, 229, 9, 20);
+    BitmapFont::drawText(g, title, px + 18, py + 20, narrow ? 2 : 3, 229, 9, 20);
 
-    std::string subInfo = "ACTIVE: " + truncateText(activeAudioSummary(), 42);
+    std::string subInfo = "ACTIVE: " + truncateText(activeAudioSummary(), narrow ? 22u : 42u);
     if (total > kMaxVisible) {
         subInfo += "  [" + std::to_string(audioOverlayScroll_ + 1) + "-" +
             std::to_string(std::min(total, audioOverlayScroll_ + kMaxVisible)) +
             "/" + std::to_string(total) + "]";
     }
-    BitmapFont::drawText(g, subInfo, px + 24, py + 54, 2, 156, 164, 178);
+    BitmapFont::drawText(
+        g, truncateText(subInfo, static_cast<std::size_t>(std::max(20, (pw - 36) / 12))),
+        px + 18, py + 52, 2, 156, 164, 178
+    );
 
+    const std::size_t rowChars = static_cast<std::size_t>(std::max(16, (pw - 64) / 12));
     int y = py + 84;
     if (tracks.empty()) {
-        BitmapFont::drawText(g, "NO AUDIO STREAMS AVAILABLE", px + 38, y + 10, 2, 156, 164, 178);
+        BitmapFont::drawText(g, "NO AUDIO STREAMS AVAILABLE", px + 30, y + 10, 2, 156, 164, 178);
     } else {
         for (int i = 0; i < visible && (audioOverlayScroll_ + i) < total; ++i) {
             const int idx = audioOverlayScroll_ + i;
             const auto& tr = tracks[static_cast<std::size_t>(idx)];
             const bool focused = (idx == audioOverlayIndex_);
-            drawPanel(g, { px + 24, y, pw - 48, 40 }, focused, focused);
+            drawPanel(g, { px + 18, y, pw - 36, 40 }, focused, focused);
             const std::string label = (tr.id == curTrack ? "* " : "  ") + tr.name;
-            BitmapFont::drawText(g, truncateText(label, 52), px + 38, y + 13, 2, 245, 247, 250);
+            BitmapFont::drawText(g, truncateText(label, rowChars), px + 30, y + 13, 2, 245, 247, 250);
             y += 48;
         }
     }
 
+    const char* footer = narrow
+        ? "TAP TO SELECT   |   TAP HEADER/BACK: RETURN"
+        : (returnToSettingsFromSubmenu_
+            ? "UP/DOWN: CHOOSE AUDIO STREAM   |   OK: SELECT   |   LEFT/BACK: SETTINGS"
+            : "UP/DOWN: CHOOSE AUDIO STREAM   |   OK: SELECT   |   BACK: CLOSE");
     BitmapFont::drawTextCentered(
         g,
-        returnToSettingsFromSubmenu_
-            ? "UP/DOWN: CHOOSE AUDIO STREAM   |   OK: SELECT   |   LEFT/BACK: SETTINGS"
-            : "UP/DOWN: CHOOSE AUDIO STREAM   |   OK: SELECT   |   BACK: CLOSE",
+        truncateText(footer, static_cast<std::size_t>(std::max(20, (pw - 24) / 12))),
         px + pw / 2,
         py + ph - 26,
         2,

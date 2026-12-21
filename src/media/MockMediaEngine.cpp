@@ -37,6 +37,26 @@ bool MockMediaEngine::openResource(kitfs::Resource resource, std::string* errorO
     return true;
 }
 
+bool MockMediaEngine::openDirectUrl(const std::string& url, std::string* errorOut) {
+    if (url.empty()) {
+        lastError_ = "Direct stream URL cannot be empty.";
+        if (errorOut) *errorOut = lastError_;
+        state_ = PlaybackState::Error;
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    openedUri_ = url;
+    positionMs_ = 0;
+    audioTrack_ = 1;
+    embeddedSubTrack_ = 1;
+    state_ = PlaybackState::Playing;
+    seekHistory_.clear();
+    lastError_.clear();
+    renderSyntheticFrame();
+    return true;
+}
+
 void MockMediaEngine::close() {
     std::lock_guard<std::mutex> lock(mutex_);
     state_ = PlaybackState::Idle;

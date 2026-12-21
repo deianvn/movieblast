@@ -1,9 +1,18 @@
 #include "platform/SdlPlatform.hpp"
 #include "platform/Kit2dSdlBackend.hpp"
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__ANDROID__)
+#include <SDL3/SDL_system.h>
+#include <jni.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <utility>
 
 namespace movieblast::platform {
 namespace {
@@ -71,6 +80,67 @@ UiCommand commandForKey(SDL_Keycode key) noexcept {
 
 } // namespace
 
+DeviceFormFactor detectPlatformFormFactor() noexcept {
+#if defined(__APPLE__) && defined(TARGET_OS_TV) && TARGET_OS_TV
+    return DeviceFormFactor::Tv;
+#elif defined(__APPLE__) && defined(TARGET_OS_IOS) && TARGET_OS_IOS
+    return DeviceFormFactor::Phone;
+#elif defined(__ANDROID__)
+    return SDL_IsTV() ? DeviceFormFactor::Tv : DeviceFormFactor::Phone;
+#else
+    return DeviceFormFactor::Auto;
+#endif
+}
+
+void appendRemoteDirectionEvents(FrameEvents& events, int& activeDirection, std::uint32_t snapshot,
+                                 core::RemoteSeekMode mode) {
+    const unsigned held = snapshot & 3u;
+    const unsigned taps = (snapshot >> 2u) & 3u;
+    const unsigned last = (snapshot >> 4u) & 3u;
+    const bool discrete = core::usesCecSeeking(mode);
+    if (discrete) {
+        // A CEC repeat may have a fresh timestamp. Only the initial press is an action;
+        // held state is never allowed to drive the player's repeat timer in this mode.
+        if (activeDirection != 0) events.seekEdges.push_back({ activeDirection, false });
+        activeDirection = 0;
+        if (taps != 0) {
+            const unsigned tap = (taps & last) != 0 ? last : (taps & 2u) != 0 ? 2u : 1u;
+            const int direction = tap == 1u ? -1 : 1;
+            events.seekEdges.push_back({ direction, true, true });
+            events.seekEdges.push_back({ direction, false, true });
+            events.commands.push_back(direction < 0 ? UiCommand::Left : UiCommand::Right);
+            events.anyActivity = true;
+        }
+        return;
+    }
+    const int desired = (held & last) != 0 ? (last == 1u ? -1 : 1)
+        : held == 1u ? -1 : held == 2u ? 1 : 0;
+    if (desired != 0 && activeDirection == desired &&
+        (taps & (desired < 0 ? 1u : 2u)) != 0) {
+        // UP followed by a new DOWN can both arrive between native frames.
+        // The current held bit alone would swallow that new click.
+        events.seekEdges.push_back({ activeDirection, false });
+        activeDirection = 0;
+    }
+    if (activeDirection != desired) {
+        if (activeDirection != 0) events.seekEdges.push_back({ activeDirection, false });
+        activeDirection = desired;
+        if (desired != 0) {
+            events.seekEdges.push_back({ desired, true });
+            events.commands.push_back(desired < 0 ? UiCommand::Left : UiCommand::Right);
+        }
+        events.anyActivity = true;
+    }
+    if (desired == 0 && taps != 0) {
+        const unsigned tap = (taps & last) != 0 ? last : (taps & 2u) != 0 ? 2u : 1u;
+        const int direction = tap == 1u ? -1 : 1;
+        events.seekEdges.push_back({ direction, true });
+        events.seekEdges.push_back({ direction, false });
+        events.commands.push_back(direction < 0 ? UiCommand::Left : UiCommand::Right);
+        events.anyActivity = true;
+    }
+}
+
 SdlPlatform::SdlPlatform() = default;
 
 SdlPlatform::~SdlPlatform() {
@@ -135,15 +205,27 @@ void SdlPlatform::shutdown() {
     }
     gamepads_.clear();
     stickHorizState_.clear();
+    hasActiveFinger_ = false;
+    mouseTouchHeld_ = false;
 
     window_.reset();
+    remoteActiveDirection_ = 0;
     kit_.reset();
     isFullscreen_ = false;
 }
 
-FrameEvents SdlPlatform::pollEvents(bool textEntryActive) {
+FrameEvents SdlPlatform::pollEvents(bool textEntryActive, bool simulateTouchWithMouse) {
     FrameEvents out;
     SDL_Event ev {};
+
+    auto toRenderCoords = [&](float wx, float wy) -> std::pair<float, float> {
+        float rx = wx;
+        float ry = wy;
+        if (SDL_Renderer* r = sdlRenderer()) {
+            SDL_RenderCoordinatesFromWindow(r, wx, wy, &rx, &ry);
+        }
+        return { rx, ry };
+    };
 
     while (SDL_PollEvent(&ev)) {
         switch (ev.type) {
@@ -153,8 +235,37 @@ FrameEvents SdlPlatform::pollEvents(bool textEntryActive) {
             break;
 
         case SDL_EVENT_WINDOW_FOCUS_LOST:
-        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+            if (hasActiveFinger_ || mouseTouchHeld_) {
+                hasActiveFinger_ = false;
+                mouseTouchHeld_ = false;
+                out.touchEvents.push_back({ TouchEventPhase::Cancel, 0.0f, 0.0f });
+            }
             out.focusLost = true;
+            break;
+
+        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        case SDL_EVENT_DID_ENTER_BACKGROUND:
+            if (hasActiveFinger_ || mouseTouchHeld_) {
+                hasActiveFinger_ = false;
+                mouseTouchHeld_ = false;
+                out.touchEvents.push_back({ TouchEventPhase::Cancel, 0.0f, 0.0f });
+            }
+            out.focusLost = true;
+            out.enteredBackground = true;
+            break;
+
+        case SDL_EVENT_WILL_ENTER_FOREGROUND:
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+        case SDL_EVENT_WINDOW_RESTORED:
+        case SDL_EVENT_WINDOW_FOCUS_GAINED:
+            hasActiveFinger_ = false;
+            mouseTouchHeld_ = false;
+            out.enteredForeground = true;
+            break;
+
+        case SDL_EVENT_RENDER_TARGETS_RESET:
+        case SDL_EVENT_RENDER_DEVICE_RESET:
+            out.renderReset = true;
             break;
 
         case SDL_EVENT_GAMEPAD_ADDED:
@@ -245,7 +356,10 @@ FrameEvents SdlPlatform::pollEvents(bool textEntryActive) {
                     out.commands.push_back(UiCommand::Down);
                     break;
                 }
+                // Android TV remotes send OK/DPAD_CENTER as SDLK_SELECT and Back as SDLK_AC_BACK;
+                // they must reach the UI while a text field is focused so OK opens the on-screen keyboard.
                 if (ev.key.key == SDLK_RETURN || ev.key.key == SDLK_KP_ENTER ||
+                    ev.key.key == SDLK_SELECT || ev.key.key == SDLK_AC_BACK ||
                     ev.key.key == SDLK_ESCAPE ||
                     ev.key.key == SDLK_UP || ev.key.key == SDLK_DOWN ||
                     ev.key.key == SDLK_LEFT || ev.key.key == SDLK_RIGHT) {
@@ -293,18 +407,23 @@ FrameEvents SdlPlatform::pollEvents(bool textEntryActive) {
         }
 
         case SDL_EVENT_MOUSE_MOTION:
+            if (ev.motion.which == SDL_TOUCH_MOUSEID) break;
             out.anyActivity = true;
+            if (simulateTouchWithMouse && mouseTouchHeld_) {
+                const auto [rx, ry] = toRenderCoords(ev.motion.x, ev.motion.y);
+                out.touchEvents.push_back({ TouchEventPhase::Move, rx, ry });
+            }
             break;
 
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             if (ev.button.which == SDL_TOUCH_MOUSEID) break;
             out.anyActivity = true;
-            if (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_RIGHT) {
-                float rx = ev.button.x;
-                float ry = ev.button.y;
-                if (SDL_Renderer* r = sdlRenderer()) {
-                    SDL_RenderCoordinatesFromWindow(r, ev.button.x, ev.button.y, &rx, &ry);
-                }
+            if (simulateTouchWithMouse && ev.button.button == SDL_BUTTON_LEFT) {
+                mouseTouchHeld_ = true;
+                const auto [rx, ry] = toRenderCoords(ev.button.x, ev.button.y);
+                out.touchEvents.push_back({ TouchEventPhase::Down, rx, ry });
+            } else if (ev.button.button == SDL_BUTTON_LEFT || ev.button.button == SDL_BUTTON_RIGHT) {
+                const auto [rx, ry] = toRenderCoords(ev.button.x, ev.button.y);
                 out.pointerEvents.push_back({
                     rx,
                     ry,
@@ -315,14 +434,24 @@ FrameEvents SdlPlatform::pollEvents(bool textEntryActive) {
             }
             break;
 
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (ev.button.which == SDL_TOUCH_MOUSEID) break;
+            if (mouseTouchHeld_ && ev.button.button == SDL_BUTTON_LEFT) {
+                mouseTouchHeld_ = false;
+                const auto [rx, ry] = toRenderCoords(ev.button.x, ev.button.y);
+                out.touchEvents.push_back({ TouchEventPhase::Up, rx, ry });
+            }
+            break;
+
         case SDL_EVENT_FINGER_DOWN:
         case SDL_EVENT_FINGER_MOTION:
         case SDL_EVENT_FINGER_UP:
         case SDL_EVENT_FINGER_CANCELED: {
             out.anyActivity = true;
-            const auto outSz = outputSize();
-            const float fx = ev.tfinger.x * static_cast<float>(outSz.x > 0 ? outSz.x : 1280);
-            const float fy = ev.tfinger.y * static_cast<float>(outSz.y > 0 ? outSz.y : 720);
+            const auto winSz = windowSize();
+            const float wx = ev.tfinger.x * static_cast<float>(winSz.x > 0 ? winSz.x : 480);
+            const float wy = ev.tfinger.y * static_cast<float>(winSz.y > 0 ? winSz.y : 860);
+            const auto [fx, fy] = toRenderCoords(wx, wy);
             if (ev.type == SDL_EVENT_FINGER_DOWN) {
                 if (!hasActiveFinger_) {
                     hasActiveFinger_ = true;
@@ -357,6 +486,41 @@ FrameEvents SdlPlatform::pollEvents(bool textEntryActive) {
         }
     }
 
+#if defined(__ANDROID__)
+    // Java observes release immediately, before SDL drains queued native key events.
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (env && activity) {
+        const jclass cls = env->GetObjectClass(activity);
+        const jmethodID method = cls ? env->GetMethodID(cls, "consumeRemoteDirections", "(I)J") : nullptr;
+        if (method) {
+            const auto snapshot = static_cast<std::uint32_t>(
+                env->CallLongMethod(activity, method, static_cast<jint>(remoteSeekMode_)));
+            if (!env->ExceptionCheck()) {
+                appendRemoteDirectionEvents(out, remoteActiveDirection_, snapshot, remoteSeekMode_);
+            }
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (cls) env->DeleteLocalRef(cls);
+        env->DeleteLocalRef(activity);
+    }
+#endif
+    if (core::usesCecSeeking(remoteSeekMode_)) {
+        // Explicit CEC mode also covers keyboard/gamepad paths that bypass Java key events.
+        for (auto& edge : out.seekEdges) edge.discrete = true;
+    }
+    if (SDL_Window* window = sdlWindow(); window && (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS)) {
+        const auto* keyboard = SDL_GetKeyboardState(nullptr);
+        bool up = keyboard[SDL_SCANCODE_UP], down = keyboard[SDL_SCANCODE_DOWN];
+        for (const auto& [id, pad] : gamepads_) {
+            (void)id;
+            up |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_UP) ||
+                SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY) < -18000;
+            down |= SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN) ||
+                SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY) > 18000;
+        }
+        out.verticalNavigation = up == down ? 0 : up ? -1 : 1;
+    }
     return out;
 }
 
@@ -453,7 +617,7 @@ void SdlPlatform::clearThumbnail() {
     uploadedThumbSeg_ = -1;
 }
 
-void SdlPlatform::uploadSubtitle(const subtitles::RenderedSubtitleBitmap& bitmap) {
+void SdlPlatform::uploadSubtitle(const subtitles::RenderedSubtitleBitmap& bitmap, float pixelScale) {
     SDL_Renderer* r = sdlRenderer();
     if (!r || bitmap.empty()) {
         clearSubtitle();
@@ -477,16 +641,19 @@ void SdlPlatform::uploadSubtitle(const subtitles::RenderedSubtitleBitmap& bitmap
     }
 
     SDL_UpdateTexture(subtitleTexture_, nullptr, bitmap.rgbaPixels.data(), bitmap.width * 4);
+    subtitlePixelScale_ = std::max(0.1f, pixelScale);
 }
 
 void SdlPlatform::renderSubtitle(int centerX, int bottomY) {
     SDL_Renderer* r = sdlRenderer();
     if (!r || !subtitleTexture_ || subtitleW_ <= 0 || subtitleH_ <= 0) return;
+    const float width = static_cast<float>(subtitleW_) / subtitlePixelScale_;
+    const float height = static_cast<float>(subtitleH_) / subtitlePixelScale_;
     const SDL_FRect dst {
-        static_cast<float>(centerX - subtitleW_ / 2),
-        static_cast<float>(bottomY - subtitleH_),
-        static_cast<float>(subtitleW_),
-        static_cast<float>(subtitleH_)
+        static_cast<float>(centerX) - width * 0.5f,
+        static_cast<float>(bottomY) - height,
+        width,
+        height
     };
     SDL_RenderTexture(r, subtitleTexture_, nullptr, &dst);
 }
@@ -507,9 +674,99 @@ void SdlPlatform::toggleFullscreen() {
     }
 }
 
+std::optional<core::LaunchHandoffRequest> SdlPlatform::pollPendingHandoff() const {
+#if defined(__ANDROID__)
+    auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+    if (!env || !activity) {
+        return std::nullopt;
+    }
+
+    jclass cls = env->GetObjectClass(activity);
+    if (!cls) {
+        env->DeleteLocalRef(activity);
+        return std::nullopt;
+    }
+
+    jmethodID mid = env->GetMethodID(cls, "consumePendingHandoff", "()[Ljava/lang/String;");
+    if (!mid) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        env->DeleteLocalRef(activity);
+        return std::nullopt;
+    }
+
+    auto arr = static_cast<jobjectArray>(env->CallObjectMethod(activity, mid));
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        arr = nullptr;
+    }
+
+    std::optional<core::LaunchHandoffRequest> result;
+    if (arr) {
+        const jsize len = env->GetArrayLength(arr);
+        auto getElem = [&](jsize idx) -> std::string {
+            if (idx >= len) return {};
+            auto jstr = static_cast<jstring>(env->GetObjectArrayElement(arr, idx));
+            if (!jstr) return {};
+            const char* chars = env->GetStringUTFChars(jstr, nullptr);
+            std::string out = chars ? chars : "";
+            if (chars) env->ReleaseStringUTFChars(jstr, chars);
+            env->DeleteLocalRef(jstr);
+            return out;
+        };
+
+        if (len >= 9) {
+            core::LaunchHandoffRequest req;
+            req.mediaUri = getElem(0);
+            req.fallbackStreamUrl = getElem(1);
+            req.displayTitle = getElem(2);
+            req.filenameEncoding = getElem(3);
+            req.credUsername = getElem(4);
+            req.credPassword = getElem(5);
+            req.credDomain = getElem(6);
+            req.hasCredentials = (getElem(7) == "1");
+            req.saveCredentials = (getElem(8) == "1");
+            if (len >= 10) {
+                req.subtitleUri = getElem(9);
+            }
+            if (req.valid()) {
+                result = std::move(req);
+            }
+        }
+        env->DeleteLocalRef(arr);
+    }
+
+    env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    return result;
+#else
+    return std::nullopt;
+#endif
+}
+
+kit2d::Point SdlPlatform::windowSize() const {
+    if (SDL_Window* win = sdlWindow()) {
+        int w = 0;
+        int h = 0;
+        if (SDL_GetWindowSize(win, &w, &h) && w > 0 && h > 0) {
+            return { w, h };
+        }
+    }
+    return outputSize();
+}
+
 kit2d::Point SdlPlatform::outputSize() const {
     if (!Kit2dSdlBridge::activeRenderer()) return { 1280, 720 };
     return graphics_.getOutputSize();
+}
+
+kit2d::Point SdlPlatform::physicalOutputSize() const {
+    int width = 0, height = 0;
+    if (auto* renderer = sdlRenderer(); renderer &&
+        SDL_GetRenderOutputSize(renderer, &width, &height) && width > 0 && height > 0)
+        return { width, height };
+    return outputSize();
 }
 
 SDL_Renderer* SdlPlatform::sdlRenderer() const noexcept {

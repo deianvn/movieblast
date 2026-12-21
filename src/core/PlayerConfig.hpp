@@ -1,5 +1,8 @@
 #pragma once
 
+#include "core/PlaybackMode.hpp"
+#include "core/RemoteSeekMode.hpp"
+
 #include <kitfs/FileSystem.hpp>
 #include <kitfs/Types.hpp>
 
@@ -12,6 +15,16 @@
 #include <vector>
 
 namespace movieblast::core {
+
+enum class LayoutPreference : std::uint8_t {
+    Auto = 0, // TV layout on TVs/landscape desktop; Phone layout on phones/portrait/touch
+    Tv,       // Force 10-foot TV layout (KitFS Actions Rail + remote controls)
+    Phone,    // Force Phone touch layout (KitFS Mobile Browser + tap left/right seek)
+};
+
+std::string_view layoutPreferenceKey(LayoutPreference pref) noexcept;
+std::string_view layoutPreferenceDisplayName(LayoutPreference pref) noexcept;
+LayoutPreference layoutPreferenceFromKey(std::string_view key) noexcept;
 
 enum class SavedSubtitleKind : std::uint8_t {
     Unset = 0,
@@ -27,12 +40,13 @@ struct MovieMediaPrefs {
     std::string externalSubtitleUri;
     int embeddedSubtitleTrackId { -1 };
     std::optional<std::string> subtitleEncoding;
+    std::optional<PlaybackMode> playbackMode;
 
     bool empty() const noexcept {
         return !audioTrackId.has_value() &&
             !showSubtitles.has_value() &&
             subtitleKind == SavedSubtitleKind::Unset &&
-            !subtitleEncoding.has_value();
+            !subtitleEncoding.has_value() && !playbackMode.has_value();
     }
 };
 
@@ -58,6 +72,11 @@ public:
     void setDefaultFilenameEncoding(std::string encodingKey);
     const std::string& defaultFilenameEncoding() const noexcept { return defaultFilenameEncoding_; }
 
+    void setLayoutPreference(LayoutPreference pref);
+    LayoutPreference layoutPreference() const noexcept { return layoutPref_; }
+    void setRemoteSeekMode(RemoteSeekMode mode) noexcept { remoteSeekMode_ = mode; }
+    RemoteSeekMode remoteSeekMode() const noexcept { return remoteSeekMode_; }
+
     void setResumePositionMs(const std::string& resourceUri, std::int64_t positionMs);
     std::optional<std::int64_t> resumePositionMs(const std::string& resourceUri) const;
     void clearResumePosition(const std::string& resourceUri);
@@ -76,6 +95,8 @@ private:
     std::vector<kitfs::MountConfig> customMounts_;
     std::string defaultSubEncoding_ { "auto" };
     std::string defaultFilenameEncoding_ { "auto" };
+    LayoutPreference layoutPref_ { LayoutPreference::Auto };
+    RemoteSeekMode remoteSeekMode_ { RemoteSeekMode::Cec };
     std::unordered_map<std::string, std::int64_t> resumePositions_;
     std::unordered_map<std::string, MovieMediaPrefs> moviePrefs_;
 };

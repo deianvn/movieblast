@@ -1,9 +1,13 @@
 #pragma once
 
+#include "core/PlaybackMode.hpp"
+
 #include <kitfs/Resource.hpp>
 
 #include <cstdint>
+#include <array>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,11 +31,13 @@ class VideoFrameBuffer {
 public:
     void publish(std::uint32_t width, std::uint32_t height, const std::uint8_t* rgbaData);
     bool copyLatest(VideoFrame& outFrame, std::uint64_t& lastSeenIndex) const;
+    std::shared_ptr<const VideoFrame> acquireLatest(std::uint64_t& lastSeenIndex) const;
     void clear();
 
 private:
     mutable std::mutex mutex_;
-    VideoFrame latest_;
+    std::shared_ptr<const VideoFrame> latest_;
+    std::array<std::shared_ptr<VideoFrame>, 3> pool_;
     std::uint64_t counter_ { 0 };
 };
 
@@ -53,7 +59,14 @@ class IMediaEngine {
 public:
     virtual ~IMediaEngine() = default;
 
+    // Applied to the next open. Backends may implement their own compatibility modes.
+    virtual void setPlaybackMode(core::PlaybackMode) {}
+    virtual std::string playbackModeDescription() const { return "Default"; }
+    virtual std::string takePlaybackNotice() { return {}; }
+    virtual void update() {}
+
     virtual bool openResource(kitfs::Resource resource, std::string* errorOut = nullptr) = 0;
+    virtual bool openDirectUrl(const std::string& url, std::string* errorOut = nullptr) = 0;
     virtual void close() = 0;
 
     virtual void play() = 0;
@@ -83,5 +96,6 @@ public:
 };
 
 bool isSupportedVideoFilename(std::string_view filename) noexcept;
+bool shouldUseFfmpegDemux(core::PlaybackMode mode, std::string_view uriOrFilename, bool remote) noexcept;
 
 } // namespace movieblast::media

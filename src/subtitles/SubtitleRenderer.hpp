@@ -24,4 +24,7 @@ RenderedSubtitleBitmap renderSubtitleUtf8(
     float fontSizePx = 38.0f
 );
 
+// Release cached fonts on their creating thread before platform shutdown.
+void shutdownSubtitleRenderer();
+
 } // namespace movieblast::subtitles

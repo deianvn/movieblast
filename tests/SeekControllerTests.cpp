@@ -1,6 +1,7 @@
 #include "TestHarness.hpp"
 
 #include "core/SegmentSeekController.hpp"
+#include "core/RemoteSeekMode.hpp"
 
 namespace {
 
@@ -167,7 +168,26 @@ void testIncrementalSeekSpeedAccelerationAndAutoCommit() {
     MB_REQUIRE(!seek.isScrubbing(), "Exited scrubbing mode cleanly after auto-commit");
 }
 
+void testCecRapidClicksAccelerateAndResetForFineAdjustment() {
+    CecSeekStepper stepper;
+    constexpr int expected[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 6, 6, 6, 6, 6, 6 };
+    std::uint64_t time = 1000;
+    for (const int step : expected) {
+        MB_REQUIRE(stepper.stepForPress(+1, time) == step, "Three clicks per 10/20/30-second tier, capped at 60 seconds");
+        time += 150;
+    }
+    MB_REQUIRE(stepper.stepForPress(-1, time) == 1, "Reversing direction restores 10-second precision");
+    MB_REQUIRE(stepper.stepForPress(-1, time + 100) == 1, "Second reverse click remains 10 seconds");
+    MB_REQUIRE(stepper.stepForPress(-1, time + 200) == 1, "Third reverse click remains 10 seconds");
+    MB_REQUIRE(stepper.stepForPress(-1, time + 300) == 2, "Fourth click increases gently to twenty seconds");
+    MB_REQUIRE(stepper.nextStep(time + 1200) == 1, "A quiet interval shows the fine next step");
+    MB_REQUIRE(stepper.stepForPress(-1, time + 1200) == 1, "A 900ms pause resets acceleration");
+    stepper.reset();
+    MB_REQUIRE(stepper.stepForPress(+1, time + 1300) == 1, "A new seek session starts at 10 seconds");
+}
+
 void runAll() {
+    testCecRapidClicksAccelerateAndResetForFineAdjustment();
     testTenSecondSegmentSnappingAndDeferredCommit();
     testZeroOvershootRemoteSeekRepeatGate();
     testIncrementalSeekSpeedAccelerationAndAutoCommit();

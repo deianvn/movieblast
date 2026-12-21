@@ -81,6 +81,28 @@ SavedSubtitleKind subtitleKindFromStr(std::string_view s) noexcept {
 
 } // namespace
 
+std::string_view layoutPreferenceKey(LayoutPreference pref) noexcept {
+    switch (pref) {
+    case LayoutPreference::Tv: return "tv";
+    case LayoutPreference::Phone: return "phone";
+    default: return "auto";
+    }
+}
+
+std::string_view layoutPreferenceDisplayName(LayoutPreference pref) noexcept {
+    switch (pref) {
+    case LayoutPreference::Tv: return "TV (10-Foot)";
+    case LayoutPreference::Phone: return "Phone (Touch)";
+    default: return "Auto (TV / Phone)";
+    }
+}
+
+LayoutPreference layoutPreferenceFromKey(std::string_view key) noexcept {
+    if (key == "tv") return LayoutPreference::Tv;
+    if (key == "phone" || key == "mobile") return LayoutPreference::Phone;
+    return LayoutPreference::Auto;
+}
+
 PlayerConfig::PlayerConfig(std::filesystem::path dataDir) : dataDir_(std::move(dataDir)) {
 }
 
@@ -147,6 +169,10 @@ void PlayerConfig::setDefaultFilenameEncoding(std::string encodingKey) {
         : std::string(kitfs::textEncodingKey(kitfs::textEncodingFromKey(encodingKey)));
 }
 
+void PlayerConfig::setLayoutPreference(LayoutPreference pref) {
+    layoutPref_ = pref;
+}
+
 void PlayerConfig::setResumePositionMs(const std::string& resourceUri, std::int64_t positionMs) {
     const std::string key = canonicalMediaKey(resourceUri);
     if (key.empty()) {
@@ -210,6 +236,8 @@ bool PlayerConfig::save(std::string* errorOut) const {
     out << "MOVIEBLAST_CFG_V1\n";
     out << "SUBENC|" << escapeField(defaultSubEncoding_) << '\n';
     out << "FSENC|" << escapeField(defaultFilenameEncoding_) << '\n';
+    out << "LAYOUT|" << layoutPreferenceKey(layoutPref_) << '\n';
+    out << "REMOTESEEK|" << remoteSeekModeKey(remoteSeekMode_) << '\n';
 
     for (const auto& m : customMounts_) {
         out << "MOUNT|"
@@ -234,7 +262,8 @@ bool PlayerConfig::save(std::string* errorOut) const {
             << subtitleKindToStr(prefs.subtitleKind) << '|'
             << escapeField(prefs.externalSubtitleUri) << '|'
             << (prefs.embeddedSubtitleTrackId >= 0 ? std::to_string(prefs.embeddedSubtitleTrackId) : "") << '|'
-            << (prefs.subtitleEncoding.has_value() ? escapeField(*prefs.subtitleEncoding) : "") << '\n';
+            << (prefs.subtitleEncoding.has_value() ? escapeField(*prefs.subtitleEncoding) : "") << '|'
+            << (prefs.playbackMode.has_value() ? playbackModeKey(*prefs.playbackMode) : "") << '\n';
     }
 
     const auto target = dataDir_ / "movieblast.cfg";
@@ -270,6 +299,8 @@ bool PlayerConfig::load(std::string* errorOut) {
         moviePrefs_.clear();
         defaultSubEncoding_ = "auto";
         defaultFilenameEncoding_ = "auto";
+        layoutPref_ = LayoutPreference::Auto;
+        remoteSeekMode_ = RemoteSeekMode::Cec;
         return true;
     }
 
@@ -292,6 +323,8 @@ bool PlayerConfig::load(std::string* errorOut) {
     moviePrefs_.clear();
     defaultSubEncoding_ = "auto";
     defaultFilenameEncoding_ = "auto";
+    layoutPref_ = LayoutPreference::Auto;
+    remoteSeekMode_ = RemoteSeekMode::Cec;
 
     while (std::getline(in, line)) {
         if (line.empty()) continue;
@@ -301,6 +334,10 @@ bool PlayerConfig::load(std::string* errorOut) {
             setDefaultSubtitleEncoding(unescapeField(cols[1]));
         } else if (cols[0] == "FSENC" && cols.size() >= 2) {
             setDefaultFilenameEncoding(unescapeField(cols[1]));
+        } else if (cols[0] == "LAYOUT" && cols.size() >= 2) {
+            setLayoutPreference(layoutPreferenceFromKey(unescapeField(cols[1])));
+        } else if (cols[0] == "REMOTESEEK" && cols.size() >= 2) {
+            setRemoteSeekMode(remoteSeekModeFromKey(cols[1]));
         } else if (cols[0] == "MOUNT" && cols.size() >= 6) {
             kitfs::MountConfig m;
             m.id = unescapeField(cols[1]);
@@ -333,6 +370,9 @@ bool PlayerConfig::load(std::string* errorOut) {
             }
             if (!cols[7].empty()) {
                 prefs.subtitleEncoding = unescapeField(cols[7]);
+            }
+            if (cols.size() >= 9 && !cols[8].empty()) {
+                prefs.playbackMode = playbackModeFromKey(cols[8]);
             }
             setMoviePrefs(uri, std::move(prefs));
         }

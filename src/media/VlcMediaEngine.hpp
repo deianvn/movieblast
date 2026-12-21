@@ -21,7 +21,7 @@ namespace movieblast::media {
 // VideoFrameBuffer while using LibVLC's native low-latency audio output and multi-format codecs.
 class VlcMediaEngine final : public IMediaEngine {
 public:
-    VlcMediaEngine();
+    explicit VlcMediaEngine(std::shared_ptr<VideoFrameBuffer> frames = std::make_shared<VideoFrameBuffer>());
     ~VlcMediaEngine() override;
 
     VlcMediaEngine(const VlcMediaEngine&) = delete;
@@ -29,7 +29,13 @@ public:
 
     bool isInitialized() const noexcept { return vlc_ != nullptr; }
 
+    void setPlaybackMode(core::PlaybackMode mode) override { playbackMode_ = mode; }
+    std::string playbackModeDescription() const override { return usingFfmpegDemux_ ? "VLC + FFmpeg" : "VLC"; }
+    std::string takePlaybackNotice() override;
+    void update() override;
+
     bool openResource(kitfs::Resource resource, std::string* errorOut = nullptr) override;
+    bool openDirectUrl(const std::string& url, std::string* errorOut = nullptr) override;
     void close() override;
 
     void play() override;
@@ -53,8 +59,8 @@ public:
     int currentEmbeddedSubtitleTrack() const override;
     void setEmbeddedSubtitleTrack(int trackId) override;
 
-    VideoFrameBuffer& videoBuffer() noexcept override { return videoBuffer_; }
-    const VideoFrameBuffer& videoBuffer() const noexcept override { return videoBuffer_; }
+    VideoFrameBuffer& videoBuffer() noexcept override { return *videoBuffer_; }
+    const VideoFrameBuffer& videoBuffer() const noexcept override { return *videoBuffer_; }
     std::string lastError() const override;
 
     libvlc_instance_t* rawInstance() const noexcept { return vlc_; }
@@ -91,6 +97,11 @@ private:
     static void videoUnlockCb(void* opaque, void* picture, void* const* planes);
     static void videoDisplayCb(void* opaque, void* picture);
 
+    bool startPlayerForCurrentMedia(std::string* errorOut);
+    void applyMediaOptions(std::string_view name, bool remote);
+    bool retryWithOtherReader();
+    bool inputFailed() const;
+
     libvlc_instance_t* vlc_ { nullptr };
     libvlc_media_player_t* player_ { nullptr };
     libvlc_media_t* media_ { nullptr };
@@ -99,12 +110,23 @@ private:
     mutable std::mutex stateMutex_;
     std::string lastError_;
     int volume_ { 90 };
+    core::PlaybackMode playbackMode_ { core::PlaybackMode::Auto };
+    bool usingFfmpegDemux_ { false };
+    std::optional<std::int64_t> pendingSeekMs_;
+    kitfs::Resource sourceResource_;
+    std::string sourceUrl_;
+    std::string playbackNotice_;
+    bool fallbackAttempted_ { false };
+    bool playbackErrorReported_ { false };
+    bool pauseRequested_ { false };
+    bool pauseWhenReady_ { false };
+    std::int64_t lastGoodPositionMs_ { 0 };
 
     std::mutex decodeMutex_;
     std::uint32_t frameWidth_ { 0 };
     std::uint32_t frameHeight_ { 0 };
     std::vector<std::uint8_t> decodeBuffer_;
-    VideoFrameBuffer videoBuffer_;
+    std::shared_ptr<VideoFrameBuffer> videoBuffer_;
 };
 
 } // namespace movieblast::media

@@ -94,6 +94,19 @@ public:
         );
     }
 
+#if defined(KIT2D_HAS_RGBA_UPLOAD)
+    std::unique_ptr<kit2d::platform::TextureResource> createRgbaTexture(
+        kit2d::Point size, const std::uint8_t* pixels, std::size_t pitch) override {
+        UniqueSdlTexture texture { SDL_CreateTexture(renderer_.get(), SDL_PIXELFORMAT_RGBA32,
+            SDL_TEXTUREACCESS_STATIC, size.x, size.y), SDL_DestroyTexture };
+        if (!texture) throw kit2d::Err { SDL_GetError() };
+        checkSdl(SDL_UpdateTexture(texture.get(), nullptr, pixels, static_cast<int>(pitch)));
+        checkSdl(SDL_SetTextureScaleMode(texture.get(), SDL_SCALEMODE_LINEAR));
+        checkSdl(SDL_SetTextureBlendMode(texture.get(), SDL_BLENDMODE_BLEND));
+        return std::make_unique<SdlBridgeTexture>(size, std::move(texture), renderer_);
+    }
+#endif
+
     std::unique_ptr<kit2d::platform::TextureResource> createSolidTexture(
         kit2d::Point size,
         kit2d::Color color

@@ -45,6 +45,7 @@ favourites.cfg
 xcuserdata/
 DerivedData/
 .gradle/
+.cxx/
 local.properties
 *.apk
 *.aab
