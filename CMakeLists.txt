@@ -9,15 +9,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
 endif()
 
-if(APPLE)
-    enable_language(OBJCXX)
-endif()
-
 option(MOVIEBLAST_BUILD_TESTS "Build MovieBlast unit and integration tests" ON)
 option(MOVIEBLAST_ENABLE_LIBVLC "Enable LibVLC playback backend when installed" ON)
 option(MOVIEBLAST_FETCH_LIBSMB2 "Fetch libsmb2 via KitFS for full SMB2/SMB3 browsing" ON)
-option(MOVIEBLAST_USE_BUNDLED_SDL3 "Build SDL3 from source instead of find_package" OFF)
-set(MOVIEBLAST_SDL3_SOURCE_DIR "" CACHE PATH "Optional path to local SDL3 checkout")
 set(MOVIEBLAST_KIT2D_SOURCE_DIR "" CACHE PATH "Optional path to local kit2d checkout")
 set(MOVIEBLAST_KITFS_SOURCE_DIR "" CACHE PATH "Optional path to local kitfs checkout")
 set(MOVIEBLAST_VLC_DIR "" CACHE PATH "Optional path to VLC root (e.g. /Applications/VLC.app/Contents/MacOS)")
@@ -30,112 +24,18 @@ set(_mb_ttf_default ON)
 if(APPLE)
     set(_mb_ttf_default OFF) # Keep native CoreText on Apple platforms.
 endif()
-option(MOVIEBLAST_USE_TTF_SUBTITLES "Use Kit2D SDL3_ttf subtitles" ${_mb_ttf_default})
+option(MOVIEBLAST_USE_TTF_SUBTITLES "Use Kit2D TrueType subtitles" ${_mb_ttf_default})
 
 # -----------------------------------------------------------------------------
-# SDL3
-# -----------------------------------------------------------------------------
-if(ANDROID OR MOVIEBLAST_USE_BUNDLED_SDL3)
-    if(NOT TARGET SDL3::SDL3)
-        if(MOVIEBLAST_SDL3_SOURCE_DIR AND EXISTS "${MOVIEBLAST_SDL3_SOURCE_DIR}/CMakeLists.txt")
-            set(_mb_sdl3_dir "${MOVIEBLAST_SDL3_SOURCE_DIR}")
-        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../fishing-arcade/.deps/SDL3-3.2.12/CMakeLists.txt")
-            set(_mb_sdl3_dir "${CMAKE_CURRENT_SOURCE_DIR}/../fishing-arcade/.deps/SDL3-3.2.12")
-        elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../drive-or-hyde/.deps/verified/9734f308e130c64a2b4df6bca5884c5aca577ee6c7c77ab3379474ea85e51f96/SDL3-3.2.12/CMakeLists.txt")
-            set(_mb_sdl3_dir "${CMAKE_CURRENT_SOURCE_DIR}/../drive-or-hyde/.deps/verified/9734f308e130c64a2b4df6bca5884c5aca577ee6c7c77ab3379474ea85e51f96/SDL3-3.2.12")
-        else()
-            include(FetchContent)
-            FetchContent_Declare(
-                SDL3
-                URL https://github.com/libsdl-org/SDL/releases/download/release-3.2.12/SDL3-3.2.12.tar.gz
-                URL_HASH SHA256=9734f308e130c64a2b4df6bca5884c5aca577ee6c7c77ab3379474ea85e51f96
-            )
-            set(SDL_SHARED ON CACHE BOOL "" FORCE)
-            set(SDL_STATIC OFF CACHE BOOL "" FORCE)
-            set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
-            set(SDL_TESTS OFF CACHE BOOL "" FORCE)
-            set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
-            set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
-            FetchContent_MakeAvailable(SDL3)
-        endif()
-
-        if(DEFINED _mb_sdl3_dir)
-            set(_mb_saved_shared "${BUILD_SHARED_LIBS}")
-            set(BUILD_SHARED_LIBS ON CACHE BOOL "" FORCE)
-            set(SDL_SHARED ON CACHE BOOL "" FORCE)
-            set(SDL_STATIC OFF CACHE BOOL "" FORCE)
-            set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
-            set(SDL_TESTS OFF CACHE BOOL "" FORCE)
-            set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
-            set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
-            add_subdirectory("${_mb_sdl3_dir}" "${CMAKE_CURRENT_BINARY_DIR}/sdl3-build" EXCLUDE_FROM_ALL)
-            if(_mb_saved_shared)
-                set(BUILD_SHARED_LIBS "${_mb_saved_shared}" CACHE BOOL "" FORCE)
-            else()
-                set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-            endif()
-        endif()
-    endif()
-else()
-    find_package(SDL3 3.2.12 CONFIG QUIET)
-    if(NOT TARGET SDL3::SDL3)
-        find_package(PkgConfig QUIET)
-        if(PkgConfig_FOUND)
-            pkg_check_modules(SDL3_PC QUIET IMPORTED_TARGET sdl3)
-            if(SDL3_PC_FOUND)
-                add_library(SDL3::SDL3 ALIAS PkgConfig::SDL3_PC)
-            endif()
-        endif()
-    endif()
+# Kit2D owns the window, native entry point, rendering and input.
+if(NOT MOVIEBLAST_KIT2D_SOURCE_DIR)
+    set(MOVIEBLAST_KIT2D_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../kit2d")
 endif()
-if(NOT TARGET SDL3::SDL3)
-    message(FATAL_ERROR "SDL3 not found. Install SDL3 (e.g. brew install sdl3) or provide SDL3_DIR.")
-endif()
-
-# -----------------------------------------------------------------------------
-# kit2d (v0.7, external backend bridged over SDL3)
-# -----------------------------------------------------------------------------
 if(MOVIEBLAST_USE_TTF_SUBTITLES)
-    include(cmake/MovieBlastSdlTtf.cmake)
-    set(KIT2D_BUILD_TEXT ON CACHE BOOL "Build fonts for MovieBlast subtitles" FORCE)
+    set(KIT2D_BUILD_TEXT ON)
 endif()
-set(KIT2D_BACKEND "external" CACHE STRING "Use MovieBlast SDL3 external backend for kit2d" FORCE)
-if(NOT TARGET SDL3_ttf::SDL3_ttf AND NOT ANDROID)
-    find_package(SDL3_ttf 3.2 CONFIG QUIET)
-endif()
-if(TARGET SDL3_ttf::SDL3_ttf)
-    set(KIT2D_BUILD_TEXT ON CACHE BOOL "Use smooth KitFS browser fonts" FORCE)
-endif()
-set(KIT2D_ASYNC_ASSETS OFF CACHE BOOL "Disable kit2d async asset worker threads" FORCE)
-set(KIT2D_BUILD_EXAMPLE OFF CACHE BOOL "Disable kit2d example" FORCE)
-set(KIT2D_BUILD_ATLAS OFF CACHE BOOL "Disable kit2d atlas CLI" FORCE)
-set(KIT2D_BUILD_COLLISION_EDITOR OFF CACHE BOOL "Disable kit2d collision editor" FORCE)
-
-set(_mb_saved_build_testing "${BUILD_TESTING}")
-set(BUILD_TESTING OFF CACHE BOOL "Temporarily disable subproject tests" FORCE)
-
-if(MOVIEBLAST_KIT2D_SOURCE_DIR AND EXISTS "${MOVIEBLAST_KIT2D_SOURCE_DIR}/CMakeLists.txt")
-    set(_mb_kit2d_dir "${MOVIEBLAST_KIT2D_SOURCE_DIR}")
-elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../kit2d/CMakeLists.txt")
-    set(_mb_kit2d_dir "${CMAKE_CURRENT_SOURCE_DIR}/../kit2d")
-elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../retroblast/third_party/kit2d/CMakeLists.txt")
-    set(_mb_kit2d_dir "${CMAKE_CURRENT_SOURCE_DIR}/../retroblast/third_party/kit2d")
-else()
-    include(FetchContent)
-    FetchContent_Declare(
-        kit2d
-        GIT_REPOSITORY https://github.com/deianvn/kit2d.git
-        GIT_TAG v0.7
-        GIT_SHALLOW TRUE
-    )
-    FetchContent_MakeAvailable(kit2d)
-endif()
-
-if(DEFINED _mb_kit2d_dir)
-    add_subdirectory("${_mb_kit2d_dir}" "${CMAKE_CURRENT_BINARY_DIR}/kit2d-build" EXCLUDE_FROM_ALL)
-endif()
-
-set(BUILD_TESTING "${_mb_saved_build_testing}" CACHE BOOL "Restore BUILD_TESTING" FORCE)
+include("${MOVIEBLAST_KIT2D_SOURCE_DIR}/cmake-modules/Kit2DApplication.cmake")
+kit2d_add_application_runtime()
 
 # -----------------------------------------------------------------------------
 # KitFS (SMB/SMBS via libsmb2, WebDAV/WebDAVS, FTP/FTPS, Local + kit2d TV UI)
@@ -251,7 +151,7 @@ target_include_directories(movieblast_core PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_link_libraries(movieblast_core PUBLIC
-    KitFS::kitfs
+    KitFS::core
     Threads::Threads
 )
 movieblast_enable_warnings(movieblast_core)
@@ -275,7 +175,7 @@ target_include_directories(movieblast_media PUBLIC
 )
 target_link_libraries(movieblast_media PUBLIC
     movieblast_core
-    KitFS::kitfs
+    KitFS::core
     Threads::Threads
 )
 target_compile_definitions(movieblast_media PUBLIC
@@ -297,21 +197,18 @@ endif()
 movieblast_enable_warnings(movieblast_media)
 
 # -----------------------------------------------------------------------------
-# Module 3: movieblast_ui (kit2d external SDL3 bridge, Unicode subtitle renderer, TV App)
+# Module 3: movieblast_ui (Kit2D, Unicode subtitle renderer, TV App)
 # -----------------------------------------------------------------------------
 set(MOVIEBLAST_UI_SOURCES
-    src/platform/Kit2dSdlBackend.cpp
-    src/platform/SdlPlatform.cpp
-    src/ui/BitmapFont.cpp
+    src/platform/AppPlatform.cpp
+    src/platform/Handoff.cpp
+    src/platform/VideoOutput.cpp
     src/ui/MovieBlastApp.cpp
 )
 if(MOVIEBLAST_USE_TTF_SUBTITLES)
     list(APPEND MOVIEBLAST_UI_SOURCES src/subtitles/SubtitleRendererTtf.cpp)
 elseif(APPLE)
-    list(APPEND MOVIEBLAST_UI_SOURCES src/subtitles/SubtitleRendererMac.mm)
-    set_source_files_properties(src/subtitles/SubtitleRendererMac.mm PROPERTIES
-        COMPILE_FLAGS "-fobjc-arc"
-    )
+    list(APPEND MOVIEBLAST_UI_SOURCES src/subtitles/SubtitleRendererSystem.cpp)
 else()
     list(APPEND MOVIEBLAST_UI_SOURCES src/subtitles/SubtitleRendererFallback.cpp)
 endif()
@@ -324,7 +221,6 @@ target_link_libraries(movieblast_ui PUBLIC
     movieblast_media
     KitFS::ui
     Kit2D::scene
-    SDL3::SDL3
 )
 if(MOVIEBLAST_USE_TTF_SUBTITLES)
     target_link_libraries(movieblast_ui PUBLIC Kit2D::text)
@@ -333,15 +229,8 @@ if(MOVIEBLAST_USE_TTF_SUBTITLES)
             MOVIEBLAST_SUBTITLE_FONT_PATH="${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/NotoSans-Regular.ttf")
     endif()
 endif()
-if(APPLE)
-    find_library(MB_CORETEXT CoreText REQUIRED)
-    find_library(MB_COREGRAPHICS CoreGraphics REQUIRED)
-    find_library(MB_COREFOUNDATION CoreFoundation REQUIRED)
-    target_link_libraries(movieblast_ui PUBLIC
-        "${MB_CORETEXT}"
-        "${MB_COREGRAPHICS}"
-        "${MB_COREFOUNDATION}"
-    )
+if(APPLE AND NOT MOVIEBLAST_USE_TTF_SUBTITLES)
+    target_link_libraries(movieblast_ui PUBLIC Kit2D::system-text)
 endif()
 movieblast_enable_warnings(movieblast_ui)
 
@@ -358,17 +247,17 @@ if(ANDROID)
         target_link_libraries(movieblast PRIVATE
             $<LINK_LIBRARY:WHOLE_ARCHIVE,smb2>
             movieblast_ui
-            SDL3::SDL3
+            Kit2D::game-runtime
             log
             android
         )
     else()
-        target_link_libraries(movieblast PRIVATE movieblast_ui SDL3::SDL3 log android)
+        target_link_libraries(movieblast PRIVATE movieblast_ui Kit2D::game-runtime log android)
     endif()
     target_link_options(movieblast PRIVATE -Wl,-Bsymbolic -Wl,--exclude-libs,ALL)
 else()
     add_executable(movieblast app/main.cpp)
-    target_link_libraries(movieblast PRIVATE movieblast_ui SDL3::SDL3)
+    target_link_libraries(movieblast PRIVATE movieblast_ui Kit2D::game-runtime)
     if(MOVIEBLAST_VLC_RPATH)
         set_target_properties(movieblast PROPERTIES
             BUILD_RPATH "${MOVIEBLAST_VLC_RPATH}"
@@ -416,9 +305,5 @@ if(MOVIEBLAST_BUILD_TESTS AND NOT ANDROID)
 
     movieblast_add_test(movieblast_app_tests tests/AppIntegrationTests.cpp)
     target_link_libraries(movieblast_app_tests PRIVATE movieblast_ui)
-    if(APPLE OR UNIX)
-        set_tests_properties(movieblast_app_tests PROPERTIES
-            ENVIRONMENT "SDL_VIDEODRIVER=dummy;SDL_AUDIODRIVER=dummy"
-        )
-    endif()
+    kit2d_headless_test(movieblast_app_tests)
 endif()

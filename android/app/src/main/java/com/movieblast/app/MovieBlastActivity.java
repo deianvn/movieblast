@@ -9,10 +9,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
-import android.os.SystemClock;
 import android.provider.Settings;
-import android.view.KeyEvent;
-import android.view.InputDevice;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import org.kit2d.Kit2DActivity;
@@ -23,7 +20,6 @@ public final class MovieBlastActivity extends Kit2DActivity {
     private boolean promptedAllFilesAccess = false;
     private final Object handoffLock = new Object();
     private String[] pendingHandoff = null;
-    private final RemoteDirectionInput remoteDirections = new RemoteDirectionInput();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -40,9 +36,9 @@ public final class MovieBlastActivity extends Kit2DActivity {
             getWindow().setNavigationBarColor(barColor);
         }
 
-        if (mLayout != null) {
-            mLayout.setBackgroundColor(Color.parseColor("#0B0D12"));
-            mLayout.setOnApplyWindowInsetsListener((view, windowInsets) -> {
+        if (contentView() != null) {
+            contentView().setBackgroundColor(Color.parseColor("#0B0D12"));
+            contentView().setOnApplyWindowInsetsListener((view, windowInsets) -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     Insets safe = windowInsets.getInsets(
                             WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -60,7 +56,7 @@ public final class MovieBlastActivity extends Kit2DActivity {
                 }
                 return windowInsets;
             });
-            mLayout.requestApplyInsets();
+            contentView().requestApplyInsets();
         }
 
         ensureStoragePermission();
@@ -150,7 +146,7 @@ public final class MovieBlastActivity extends Kit2DActivity {
         return v != null ? v : "";
     }
 
-    // Called via JNI from the SDL thread on startup and on each frame to pick up
+    // Called via JNI from the render thread on startup and on each frame to pick up
     // FileBlast handoffs (including warm singleTask launches via onNewIntent).
     public String[] consumePendingHandoff() {
         synchronized (handoffLock) {
@@ -191,56 +187,21 @@ public final class MovieBlastActivity extends Kit2DActivity {
 
     @Override
     protected String[] getLibraries() {
-        return new String[] {
-            "c++_shared",
-            "vlc",
-            "SDL3",
-            "main"
-        };
+        String[] runtime = super.getLibraries();
+        String[] libraries = new String[runtime.length + 2];
+        libraries[0] = "c++_shared";
+        libraries[1] = "vlc";
+        System.arraycopy(runtime, 0, libraries, 2, runtime.length);
+        return libraries;
     }
 
     @Override
-    public boolean dispatchKeyEvent(KeyEvent event) {
-        final int key = event.getKeyCode();
-        if ((key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT) &&
-                (event.getAction() == KeyEvent.ACTION_DOWN || event.getAction() == KeyEvent.ACTION_UP)) {
-            remoteDirections.accept(key == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1,
-                    event.getAction() == KeyEvent.ACTION_DOWN && !event.isCanceled(),
-                    event.getRepeatCount() > 0, event.getEventTime(), SystemClock.uptimeMillis(),
-                    (event.getSource() & InputDevice.SOURCE_HDMI) == InputDevice.SOURCE_HDMI);
-            // SDL gets one current-state snapshot per frame, rather than a repeat backlog.
-            return true;
-        }
-        if (event.getKeyCode() != KeyEvent.KEYCODE_BACK) {
-            return super.dispatchKeyEvent(event);
-        }
-        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
-            onBackPressed();
-        }
+    protected boolean coalesceRemoteDirections() {
         return true;
     }
 
-    // Called on the SDL thread. Contains no key history to replay after a stall.
-    public long consumeRemoteDirections(int mode) {
-        return remoteDirections.consume(SystemClock.uptimeMillis(), mode);
-    }
-
     @Override
-    public void onWindowFocusChanged(boolean hasFocus) {
-        if (!hasFocus) remoteDirections.cancel();
-        super.onWindowFocusChanged(hasFocus);
-    }
-
-    @Override
-    protected void onPause() {
-        remoteDirections.cancel();
-        super.onPause();
-    }
-
-    @Override
-    @SuppressWarnings("deprecation")
-    public void onBackPressed() {
-        onNativeKeyDown(KeyEvent.KEYCODE_ESCAPE);
-        onNativeKeyUp(KeyEvent.KEYCODE_ESCAPE);
+    protected boolean handleBackAsEscape() {
+        return true;
     }
 }

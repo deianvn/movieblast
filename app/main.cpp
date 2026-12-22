@@ -1,12 +1,12 @@
 #include "ui/MovieBlastApp.hpp"
 
-#include <SDL3/SDL_main.h>
+#include <kit2d/GameMain.hpp>
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 
-int main(int argc, char** argv) {
+int kit2d::gameMain(int argc, char** argv) {
     movieblast::ui::LaunchOptions options;
 
     for (int i = 1; i < argc; ++i) {

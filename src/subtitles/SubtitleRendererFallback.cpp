@@ -1,6 +1,6 @@
 #include "subtitles/SubtitleRenderer.hpp"
 
-#include <kitfs/ui/BitmapFont.hpp>
+#include <kit2d/core/BitmapFont.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -17,7 +17,7 @@ std::vector<char32_t> decodeUtf8Codepoints(std::string_view utf8) {
     out.reserve(utf8.size());
     std::size_t i = 0;
     while (i < utf8.size()) {
-        const char32_t cp = kitfs::ui::decodeNextUtf8(utf8, i);
+        const char32_t cp = kit2d::decodeNextUtf8(utf8, i);
         if (cp != U'\r') {
             out.push_back(cp);
         }
@@ -169,7 +169,7 @@ RenderedSubtitleBitmap renderSubtitleUtf8(
         const int startY = padY + static_cast<int>(li) * lineSpacing;
 
         for (std::size_t ci = 0; ci < line.size(); ++ci) {
-            const auto& glyph = kitfs::ui::lookupGlyph5x7(line[ci]);
+            const auto& glyph = kit2d::lookupGlyph5x7(line[ci]);
             const int gx = startX + static_cast<int>(ci) * glyphAdvance;
             for (int row = 0; row < 7; ++row) {
                 const std::uint8_t bits = glyph[static_cast<std::size_t>(row)];

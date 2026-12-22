@@ -5,7 +5,7 @@
 #include "core/SegmentSeekController.hpp"
 #include "media/MediaEngine.hpp"
 #include "media/ThumbnailService.hpp"
-#include "platform/SdlPlatform.hpp"
+#include "platform/AppPlatform.hpp"
 #include "subtitles/CharsetConverter.hpp"
 #include "subtitles/SubtitleParser.hpp"
 
@@ -112,7 +112,7 @@ public:
 
     void dispatchCommand(platform::UiCommand cmd);
     void dispatchSeekEdge(int direction, bool pressed, bool discrete = false);
-    void dispatchTouch(platform::TouchEventPhase phase, float x, float y);
+    void dispatchTouch(platform::TouchEventPhase phase, float x, float y, bool fromMouse = false);
     void dispatchPointer(const platform::PointerEvent& ptr);
     void dispatchTextChar(char ch);
     void dispatchBackspace();
@@ -187,7 +187,8 @@ private:
     bool isTextEntryActive() const noexcept;
     void openBrowser(BrowserModeKind mode);
     void handleBrowserFileOpened(kitfs::Resource resource);
-    void configureBrowserActions();
+    kitfs::ui::BrowserOptions browserOptions();
+    void dispatchPointers(const std::vector<kit2d::PointerInput>& events);
     std::optional<std::string> discoverSidecarSubtitles(const kitfs::Resource& videoResource);
     void applyPendingMediaTracks();
     void saveActiveMoviePrefs(
@@ -242,9 +243,9 @@ private:
     void renderAudioOverlay(kit2d::Graphics& g, int w, int h);
 
     LaunchOptions options_ {};
-    platform::DeviceFormFactor detectedFormFactor_ { platform::DeviceFormFactor::Auto };
+    kit2d::DeviceFormFactor detectedFormFactor_ { kit2d::DeviceFormFactor::Desktop };
     core::LayoutPreference layoutPref_ { core::LayoutPreference::Auto };
-    platform::SdlPlatform platform_;
+    platform::AppPlatform platform_;
     kit2d::Viewport uiViewport_ { 1280.0f, 720.0f, kit2d::Viewport::Fit };
     kit2d::SpriteBatch spriteBatch_ { 2048 };
     int logicalW_ { 1280 };

@@ -49,7 +49,6 @@ android {
                 arguments += listOf(
                     "-DANDROID_STL=c++_static",
                     "-DMOVIEBLAST_BUILD_TESTS=OFF",
-                    "-DMOVIEBLAST_USE_BUNDLED_SDL3=ON",
                     "-DKITFS_ENABLE_CURL=OFF",
                     "-DMOVIEBLAST_ANDROID_LIBVLC_SO=${libvlcArm64So.absolutePath}",
                     "-DMOVIEBLAST_ANDROID_VLC_INCLUDE_DIR=${libvlcIncludeDir.absolutePath}"

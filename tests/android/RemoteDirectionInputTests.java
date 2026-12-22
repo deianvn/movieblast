@@ -1,5 +1,7 @@
 package com.movieblast.app;
 
+import org.kit2d.RemoteDirectionInput;
+
 /** Host-side regression test; no Android runtime or test dependency is needed. */
 public final class RemoteDirectionInputTests {
     private static void require(boolean value, String message) {

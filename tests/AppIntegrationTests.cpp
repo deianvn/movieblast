@@ -7,6 +7,7 @@
 #include "ui/MovieBlastApp.hpp"
 
 #include <kitfs/kitfs.hpp>
+#include <kit2d/testing/Runtime.hpp>
 
 #include <chrono>
 #include <filesystem>
@@ -1217,58 +1218,46 @@ void testMovieBrowserFiltersAndCustomPlaybackActions() {
 }
 
 void testSubtitleDensityUsesPhysicalPixels() {
-    SdlPlatform platform;
+    AppPlatform platform;
     PlatformConfig config;
     config.hidden = true;
     config.width = 1920;
     config.height = 1080;
     std::string error;
     MB_REQUIRE(platform.initialize(config, &error), "Initialize subtitle density test: " + error);
-    MB_REQUIRE(SDL_SetRenderLogicalPresentation(platform.sdlRenderer(), 640, 360,
-                   SDL_LOGICAL_PRESENTATION_LETTERBOX), "Set a scaled logical UI");
-    int logicalWidth = 0, logicalHeight = 0;
-    SDL_RendererLogicalPresentation presentation {};
-    MB_REQUIRE(SDL_GetRenderLogicalPresentation(platform.sdlRenderer(), &logicalWidth, &logicalHeight,
-                   &presentation), "Query logical presentation");
+    platform.graphics().setLogicalSize(640, 360);
+    const auto logical = platform.graphics().getLogicalSize();
     const auto physical = platform.physicalOutputSize();
-    MB_REQUIRE(logicalWidth == 640 && logicalHeight == 360, "Logical UI is smaller than the display");
+    MB_REQUIRE(logical.x == 640 && logical.y == 360, "Logical UI is smaller than the display");
     MB_REQUIRE(physical.x >= 1920 && physical.y >= 1080,
                "Subtitle resolution follows the physical output instead of the scaled logical UI");
     platform.shutdown();
 }
 
 void testTvRemoteKeysReachFocusedTextFields() {
-    SdlPlatform platform;
+    AppPlatform platform;
     PlatformConfig config;
     config.hidden = true;
     std::string err;
     MB_REQUIRE(platform.initialize(config, &err), "Initialize remote input test: " + err);
     (void)platform.pollEvents();
-    auto key = [](SDL_Keycode code, bool repeat = false) {
-        SDL_Event event {};
-        event.type = SDL_EVENT_KEY_DOWN;
-        event.key.key = code;
-        event.key.down = true;
-        event.key.repeat = repeat;
-        MB_REQUIRE(SDL_PushEvent(&event), "Queue remote key");
-    };
-    key(SDLK_SELECT);
+    kit2d::testing::pushKey(kit2d::Key::Select);
     const auto select = platform.pollEvents(/*textEntryActive=*/true);
     MB_REQUIRE(select.commands.size() == 1 && select.commands.front() == UiCommand::Confirm,
                "Android DPAD_CENTER/Select activates text fields");
-    key(SDLK_AC_BACK);
+    kit2d::testing::pushKey(kit2d::Key::Back);
     const auto back = platform.pollEvents(true);
     MB_REQUIRE(back.commands.size() == 1 && back.commands.front() == UiCommand::Back,
                "Android Back reaches a focused text field");
-    key(SDLK_SPACE);
+    kit2d::testing::pushKey(kit2d::Key::Space);
     const auto space = platform.pollEvents(true);
-    MB_REQUIRE(space.commands.empty() && space.typedChars == std::vector<char> { ' ' },
+    MB_REQUIRE(space.commands.empty() && space.text.typedChars == std::vector<char> { ' ' },
                "Space remains text when editing credentials");
-    for (int i = 0; i < 100; ++i) key(SDLK_RIGHT, true);
+    for (int i = 0; i < 100; ++i) kit2d::testing::pushKey(kit2d::Key::Right, true, true);
     const auto repeats = platform.pollEvents(false);
-    MB_REQUIRE(repeats.seekEdges.empty(), "SDL key-repeat floods never enqueue seek steps");
+    MB_REQUIRE(repeats.seekEdges.empty(), "Key-repeat floods never enqueue seek steps");
     platform.setRemoteSeekMode(movieblast::core::RemoteSeekMode::Cec);
-    key(SDLK_RIGHT);
+    kit2d::testing::pushKey(kit2d::Key::Right);
     const auto cecKeyboard = platform.pollEvents(false);
     MB_REQUIRE(cecKeyboard.seekEdges.size() == 1 && cecKeyboard.seekEdges.front().discrete,
                "Forced CEC mode also covers inputs outside the Java remote bridge");

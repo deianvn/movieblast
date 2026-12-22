@@ -1,7 +1,7 @@
 #include "subtitles/SubtitleRenderer.hpp"
 
 #include <kit2d/text/Font.hpp>
-#include <SDL3/SDL.h>
+#include <kit2d/core/Log.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -15,7 +15,7 @@ thread_local std::unique_ptr<kit2d::Font> font;
 kit2d::Font& subtitleFont(float pixelSize) {
     if (!font) {
 #if defined(__ANDROID__)
-        // SDL opens APK assets through its Android IO adapter.
+        // Kit2D resolves relative font paths against APK assets.
         font = std::make_unique<kit2d::Font>("fonts/NotoSans-Regular.ttf", pixelSize);
         for (const char* path : {
                  "/system/fonts/NotoNaskhArabic-Regular.ttf", "/system/fonts/NotoSansArabic-Regular.ttf",
@@ -58,7 +58,7 @@ RenderedSubtitleBitmap renderSubtitleUtf8(std::string_view text, int maxWidthPx,
         auto glyphs = subtitleFont(fontSizePx).renderUtf8(normalized, maxWidthPx - 2 * padX,
             { 250, 250, 252, 255 }, kit2d::TextAlignment::Center);
         if (glyphs.width <= 0 || glyphs.height <= 0) return result;
-        // SDL_ttf's wrapped surface spans the entire wrap width. Trim unused
+        // The wrapped surface spans the entire wrap width. Trim unused
         // side margins so the backdrop fits the longest centered line.
         int left = glyphs.width, right = -1;
         for (int y = 0; y < glyphs.height; ++y)
@@ -104,7 +104,7 @@ RenderedSubtitleBitmap renderSubtitleUtf8(std::string_view text, int maxWidthPx,
                 blend(pixel, 250, 250, 252, alpha[i]);
             }
     } catch (const std::exception& error) {
-        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Subtitle font rendering failed: %s", error.what());
+        kit2d::logError((std::string("Subtitle font rendering failed: ") + error.what()).c_str());
         return {};
     }
     return result;

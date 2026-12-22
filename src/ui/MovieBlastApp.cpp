@@ -5,9 +5,8 @@
 #include "media/VlcMediaEngine.hpp"
 #endif
 #include "subtitles/SubtitleRenderer.hpp"
-#include "ui/BitmapFont.hpp"
+#include <kit2d/core/BitmapFont.hpp>
 
-#include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <array>
@@ -18,6 +17,7 @@
 #include <ctime>
 
 namespace movieblast::ui {
+using kit2d::BitmapFont;
 namespace {
 
 constexpr int kUiWidth = 1280;
@@ -28,16 +28,6 @@ constexpr int kSettingsRows = 7;
 
 int settingsRowPitch(int height) {
     return std::clamp((height - 144) / kSettingsRows, 40, 52);
-}
-
-kitfs::ui::TouchPhase toKitfsTouchPhase(platform::TouchEventPhase p) noexcept {
-    switch (p) {
-    case platform::TouchEventPhase::Down: return kitfs::ui::TouchPhase::Down;
-    case platform::TouchEventPhase::Move: return kitfs::ui::TouchPhase::Move;
-    case platform::TouchEventPhase::Up: return kitfs::ui::TouchPhase::Up;
-    case platform::TouchEventPhase::Cancel: return kitfs::ui::TouchPhase::Cancel;
-    }
-    return kitfs::ui::TouchPhase::Cancel;
 }
 
 struct SourceProtoSpec {
@@ -75,7 +65,7 @@ std::string toLowerCopy(std::string_view sv) {
 }
 
 std::string truncateText(std::string_view text, std::size_t maxChars) {
-    return kitfs::ui::truncateUtf8(text, maxChars);
+    return kit2d::truncateUtf8(text, maxChars);
 }
 
 std::string sanitizeId(std::string_view label) {
@@ -144,14 +134,12 @@ kitfs::ui::Theme makeCinemaTheme() {
 }
 
 std::filesystem::path resolveDefaultDataDir() {
-    std::unique_ptr<char, decltype(&SDL_free)> raw {
-        SDL_GetPrefPath("movieblast", "movieblast"),
-        SDL_free
-    };
-    if (raw && raw.get()[0] != '\0') {
-        return std::filesystem::path { raw.get() };
+    try {
+        return kit2d::preferencePath("movieblast", "movieblast");
+    } catch (const kit2d::Err& error) {
+        kit2d::logWarning(error.what());
+        return std::filesystem::current_path() / "movieblast-data";
     }
-    return std::filesystem::current_path() / "movieblast-data";
 }
 
 } // namespace
@@ -191,9 +179,9 @@ void MovieBlastApp::applyEffectiveLayoutMode() {
         browserView_->setLayoutMode(kitfs::ui::LayoutMode::Phone);
         break;
     case core::LayoutPreference::Auto:
-        if (detectedFormFactor_ == platform::DeviceFormFactor::Tv) {
+        if (detectedFormFactor_ == kit2d::DeviceFormFactor::Tv) {
             browserView_->setLayoutMode(kitfs::ui::LayoutMode::Tv);
-        } else if (detectedFormFactor_ == platform::DeviceFormFactor::Phone) {
+        } else if (detectedFormFactor_ == kit2d::DeviceFormFactor::Phone) {
             browserView_->setLayoutMode(kitfs::ui::LayoutMode::Phone);
         } else {
             browserView_->setLayoutMode(kitfs::ui::LayoutMode::Auto);
@@ -209,7 +197,7 @@ kit2d::Point MovieBlastApp::computeLogicalUiSize() const {
 
     const bool usePhoneLogical = (layoutPref_ == core::LayoutPreference::Phone) ||
         (layoutPref_ == core::LayoutPreference::Auto &&
-         (detectedFormFactor_ == platform::DeviceFormFactor::Phone ||
+         (detectedFormFactor_ == kit2d::DeviceFormFactor::Phone ||
           outH > outW || outW < 820));
 
     if (!usePhoneLogical) {
@@ -228,7 +216,7 @@ kit2d::Point MovieBlastApp::computeLogicalUiSize() const {
 
 bool MovieBlastApp::initialize(const LaunchOptions& options, std::string* errorOut) {
     options_ = options;
-    detectedFormFactor_ = platform::detectPlatformFormFactor();
+    detectedFormFactor_ = kit2d::deviceFormFactor();
 
     const auto dataDir = options.dataDirOverride.empty()
         ? resolveDefaultDataDir()
@@ -254,7 +242,7 @@ bool MovieBlastApp::initialize(const LaunchOptions& options, std::string* errorO
     layoutPref_ = options.layoutOverride.value_or(config_->layoutPreference());
     const bool startAsPhone = (layoutPref_ == core::LayoutPreference::Phone) ||
         (layoutPref_ == core::LayoutPreference::Auto &&
-         detectedFormFactor_ == platform::DeviceFormFactor::Phone);
+         detectedFormFactor_ == kit2d::DeviceFormFactor::Phone);
 
     platform::PlatformConfig pcfg;
     pcfg.windowTitle = "MovieBlast";
@@ -265,7 +253,7 @@ bool MovieBlastApp::initialize(const LaunchOptions& options, std::string* errorO
         ? options.windowHeightOverride
         : (startAsPhone ? kPhoneHeight : kUiHeight);
     pcfg.fullscreen = options.fullscreen ||
-        detectedFormFactor_ == platform::DeviceFormFactor::Tv;
+        detectedFormFactor_ == kit2d::DeviceFormFactor::Tv;
     pcfg.hidden = options.hidden;
     if (!platform_.initialize(pcfg, errorOut)) {
         return false;
@@ -298,14 +286,13 @@ bool MovieBlastApp::initialize(const LaunchOptions& options, std::string* errorO
 
     configureDefaultMounts();
 
-    browserView_ = std::make_unique<kitfs::ui::BrowserView>(fileSystem_, makeCinemaTheme());
-    browserView_->prepare();
-    applyEffectiveLayoutMode();
-    browserView_->controller().setHeaderTitle("MOVIEBLAST");
-    browserView_->controller().setAddSourceLabel("Add SMB / WebDAVS / FTP / Local Source");
-    browserView_->controller().setAutoDiscoveryEnabled(true);
-    browserView_->controller().setAsyncOperationsEnabled(!options.hidden);
-    kitfs::ui::BrowserCallbacks callbacks;
+    kitfs::ui::BrowserConfig browser;
+    browser.title = "MOVIEBLAST";
+    browser.addSourceLabel = "Add SMB / WebDAVS / FTP / Local Source";
+    browser.theme = makeCinemaTheme();
+    browser.content = browserOptions();
+    browser.asyncOperations = !options.hidden;
+    auto& callbacks = browser.callbacks;
     callbacks.onOpenFile = [this](kitfs::Resource resource) {
         handleBrowserFileOpened(std::move(resource));
     };
@@ -324,11 +311,10 @@ bool MovieBlastApp::initialize(const LaunchOptions& options, std::string* errorO
             running_ = false;
         }
     };
-    callbacks.onCopyPathToClipboard = [](const std::string& path) -> bool {
-        return SDL_SetClipboardText(path.c_str());
-    };
-    browserView_->controller().setCallbacks(std::move(callbacks));
-    configureBrowserActions();
+    callbacks.onCopyPathToClipboard = kit2d::setClipboardText;
+    browserView_ = std::make_unique<kitfs::ui::BrowserView>(fileSystem_, std::move(browser));
+    browserView_->prepare();
+    applyEffectiveLayoutMode();
     browserView_->controller().openSourcesRoot();
 
     if (options.mediaEngineFactory) engine_ = options.mediaEngineFactory();
@@ -362,7 +348,7 @@ bool MovieBlastApp::initialize(const LaunchOptions& options, std::string* errorO
             statusBannerTimer_ = 4.0f;
         }
     }
-    // On Android, pending intent handoffs are polled in run() after SDL renders the initial frame,
+    // On Android, pending intent handoffs are polled in run() after Kit2D renders the initial frame,
     // preventing a black screen while connecting to SMB/remote servers.
     if (!handledInitialLaunch && !options.initialMediaUriOrPath.empty()) {
         auto res = fileSystem_.resolve(options.initialMediaUriOrPath);
@@ -444,15 +430,7 @@ bool MovieBlastApp::isTextEntryActive() const noexcept {
             addSourceModal_.focusedField == AddSourceModalState::Field::Domain;
     }
     if (screen_ == AppScreen::Browser && browserView_) {
-        const auto& ctrl = browserView_->controller();
-        if (ctrl.focusPane() == kitfs::ui::FocusPane::CredentialsModal &&
-            ctrl.credentialsDialog().has_value() &&
-            !ctrl.credentialsDialog()->oskOpen) {
-            const auto f = ctrl.credentialsDialog()->focusedField;
-            return f == kitfs::ui::CredentialsDialogState::Field::Username ||
-                f == kitfs::ui::CredentialsDialogState::Field::Password ||
-                f == kitfs::ui::CredentialsDialogState::Field::Domain;
-        }
+        return browserView_->controller().wantsTextInput();
     }
     return false;
 }
@@ -472,7 +450,7 @@ int MovieBlastApp::run() {
 
         const bool simTouch = isPhoneLayout() && !(screen_ == AppScreen::Browser && addSourceModal_.open);
         const auto events = platform_.pollEvents(isTextEntryActive(), simTouch);
-        if (events.quitRequested) {
+        if (events.input.quitRequested) {
             running_ = false;
             break;
         }
@@ -482,20 +460,20 @@ int MovieBlastApp::run() {
             pendingTapTimer_ = 0.0f;
             pendingTapZone_ = 0;
         }
-        if (events.enteredBackground) {
+        if (events.input.enteredBackground) {
             isBackgrounded_ = true;
         }
-        if (events.enteredForeground) {
+        if (events.input.enteredForeground) {
             isBackgrounded_ = false;
         }
         if (auto pendingHandoff = platform_.pollPendingHandoff(); pendingHandoff.has_value()) {
             (void)applyLaunchHandoff(*pendingHandoff);
         }
-        if (events.renderReset && browserView_) {
+        if (events.input.renderReset && browserView_) {
             try {
                 browserView_->rebuildGraphics();
             } catch (const std::exception& ex) {
-                SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Atlas rebuild error: %s", ex.what());
+                kit2d::logError((std::string("Atlas rebuild error: ") + ex.what()).c_str());
             }
         }
         if (events.anyActivity && screen_ == AppScreen::Player) {
@@ -503,17 +481,9 @@ int MovieBlastApp::run() {
         }
 
         if (screen_ == AppScreen::Browser) {
-            if (addSourceModal_.open) {
-                for (char ch : events.typedChars) dispatchTextChar(ch);
-                if (events.backspacePressed) dispatchBackspace();
-                for (const auto& t : events.touchEvents) dispatchTouch(t.phase, t.x, t.y);
-                for (const auto& ptr : events.pointerEvents) dispatchPointer(ptr);
-            } else if (browserView_) {
-                for (char ch : events.typedChars) browserView_->controller().handleTextInput(ch);
-                if (events.backspacePressed) browserView_->controller().handleTextBackspace();
-                for (const auto& t : events.touchEvents) dispatchTouch(t.phase, t.x, t.y);
-                for (const auto& ptr : events.pointerEvents) dispatchPointer(ptr);
-            }
+            for (char ch : events.text.typedChars) dispatchTextChar(ch);
+            if (events.text.backspacePressed) dispatchBackspace();
+            dispatchPointers(events.input.pointerEvents);
             for (const auto cmd : events.commands) {
                 dispatchCommand(cmd);
             }
@@ -533,22 +503,17 @@ int MovieBlastApp::run() {
                 }
                 dispatchCommand(cmd);
             }
-            for (const auto& t : events.touchEvents) {
-                dispatchTouch(t.phase, t.x, t.y);
-            }
-            for (const auto& ptr : events.pointerEvents) {
-                dispatchPointer(ptr);
-            }
+            dispatchPointers(events.input.pointerEvents);
         }
 
         if (browserView_) browserView_->controller().setNavigationHeld(
-            screen_ == AppScreen::Browser && !addSourceModal_.open ? events.verticalNavigation : 0);
+            screen_ == AppScreen::Browser && !addSourceModal_.open ? events.input.verticalNavigation : 0);
         tickFrame(dt);
         if (!isBackgrounded_) {
             try {
                 renderFrame();
             } catch (const std::exception& ex) {
-                SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Render error: %s", ex.what());
+                kit2d::logError((std::string("Render error: ") + ex.what()).c_str());
             }
         }
 
@@ -556,7 +521,7 @@ int MovieBlastApp::run() {
         if (options_.headlessFrames > 0 && frames >= options_.headlessFrames) {
             running_ = false;
         } else {
-            SDL_Delay(16);
+            kit2d::delay(16);
         }
     }
 
@@ -724,7 +689,7 @@ void MovieBlastApp::openBrowser(BrowserModeKind mode) {
     if (browserView_) {
         auto& ctrl = browserView_->controller();
         ctrl.setMode(kitfs::ui::BrowserMode::BrowseFiles);
-        configureBrowserActions();
+        ctrl.setOptions(browserOptions());
         if (mode == BrowserModeKind::PickSubtitle) {
             ctrl.setHeaderTitle("SELECT SUBTITLE (.SRT / .SUB)");
             if (activeVideo_.valid()) {
@@ -739,22 +704,21 @@ void MovieBlastApp::openBrowser(BrowserModeKind mode) {
     screen_ = AppScreen::Browser;
 }
 
-void MovieBlastApp::configureBrowserActions() {
-    if (!browserView_) return;
-    auto& browser = browserView_->controller();
-    browser.setActions(kitfs::ui::Actions::NONE);
+kitfs::ui::BrowserOptions MovieBlastApp::browserOptions() {
+    kitfs::ui::BrowserOptions content;
+    content.actions = kitfs::ui::Actions::NONE;
     if (browserMode_ == BrowserModeKind::PickSubtitle) {
-        browser.setCustomActions({});
-        browser.setFileFilter(kitfs::ui::Filter::SRT | kitfs::ui::Filter::SUB);
+        content.filter = kitfs::ui::Filter::SRT | kitfs::ui::Filter::SUB;
     } else {
-        browser.setFileFilter(kitfs::ui::Filter::VIDEO);
-        browser.setCustomActions({
+        content.filter = kitfs::ui::Filter::VIDEO;
+        content.customActions = {
             { "play", "Play", [this](kitfs::Resource file) { (void)openVideoResource(std::move(file)); } },
             { "play-from-beginning", "Play from Beginning", [this](kitfs::Resource file) {
                 (void)openVideoResource(std::move(file), true);
             } }
-        });
+        };
     }
+    return content;
 }
 
 void MovieBlastApp::handleBrowserFileOpened(kitfs::Resource resource) {
@@ -845,12 +809,7 @@ bool MovieBlastApp::openVideoResource(kitfs::Resource resource, bool fromBeginni
 
     std::string err;
     if (!engine_->openResource(resource, &err)) {
-        SDL_LogError(
-            SDL_LOG_CATEGORY_APPLICATION,
-            "MovieBlast openResource failed for '%s': %s",
-            resource.uriString().c_str(),
-            err.c_str()
-        );
+        kit2d::logError(("MovieBlast openResource failed for '" + resource.uriString() + "': " + err).c_str());
         screen_ = AppScreen::Browser;
         statusBanner_ = "PLAYBACK ERROR: " + err;
         statusBannerTimer_ = 4.5f;
@@ -1088,14 +1047,7 @@ bool MovieBlastApp::applyLaunchHandoff(const core::LaunchHandoffRequest& request
         return false;
     }
 
-    SDL_LogInfo(
-        SDL_LOG_CATEGORY_APPLICATION,
-        "MovieBlast applying handoff: media='%s' fallback='%s' creds=%d enc='%s'",
-        request.mediaUri.c_str(),
-        request.fallbackStreamUrl.c_str(),
-        request.hasCredentials ? 1 : 0,
-        request.filenameEncoding.c_str()
-    );
+    kit2d::logInfo("MovieBlast applying playback handoff");
 
     if (!request.filenameEncoding.empty()) {
         const auto enc = kitfs::textEncodingFromKey(request.filenameEncoding);
@@ -2104,7 +2056,16 @@ void MovieBlastApp::handleAddSourcePointer(const platform::PointerEvent& ptr) {
     handleAddSourceTap(world.x, world.y, isPhoneLayout());
 }
 
-void MovieBlastApp::dispatchTouch(platform::TouchEventPhase phase, float x, float y) {
+void MovieBlastApp::dispatchPointers(const std::vector<kit2d::PointerInput>& events) {
+    for (const auto& event : events) {
+        if (const auto* touch = std::get_if<kit2d::TouchEvent>(&event))
+            dispatchTouch(touch->phase, touch->x, touch->y, touch->fromMouse);
+        else
+            dispatchPointer(std::get<kit2d::PointerEvent>(event));
+    }
+}
+
+void MovieBlastApp::dispatchTouch(platform::TouchEventPhase phase, float x, float y, bool fromMouse) {
     const kit2d::Vec2 world = uiViewport_.unproject({ x, y });
 
     if (screen_ == AppScreen::Browser) {
@@ -2116,10 +2077,10 @@ void MovieBlastApp::dispatchTouch(platform::TouchEventPhase phase, float x, floa
         }
         if (!browserView_) return;
         if (phase == platform::TouchEventPhase::Up && handleBrowserEncodingPillTap(world.x, world.y)) {
-            browserView_->handleTouchInput(kitfs::ui::TouchPhase::Cancel, x, y, &uiViewport_);
+            browserView_->handleInput(kit2d::TouchEvent {kit2d::TouchPhase::Cancel});
             return;
         }
-        browserView_->handleTouchInput(toKitfsTouchPhase(phase), x, y, &uiViewport_);
+        browserView_->handleInput(kit2d::TouchEvent {phase, x, y, fromMouse}, &uiViewport_);
         return;
     }
 
@@ -2134,9 +2095,7 @@ void MovieBlastApp::dispatchPointer(const platform::PointerEvent& ptr) {
         }
         if (!browserView_) return;
         if (handleBrowserEncodingPillClick(ptr)) return;
-        browserView_->handlePointerInput(
-            ptr.x, ptr.y, ptr.leftClick, ptr.rightClick, ptr.scrollY, &uiViewport_
-        );
+        browserView_->handleInput(ptr, &uiViewport_);
         return;
     }
 
@@ -2172,7 +2131,7 @@ void MovieBlastApp::dispatchSeekEdge(int direction, bool pressed, bool discrete)
         seekGate_.releaseAll();
         if (!cecScrubbing_ || !seek_.isScrubbing()) cecStepper_.reset();
         cecScrubbing_ = true;
-        const int segments = cecStepper_.stepForPress(direction, SDL_GetTicks());
+        const int segments = cecStepper_.stepForPress(direction, kit2d::ticks());
         seek_.stepSegment((direction < 0 ? -1 : 1) * segments);
         if (thumbnails_) thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
         return;
@@ -2926,11 +2885,7 @@ void MovieBlastApp::renderFrame() {
     }
     uiViewport_.update(logicalW_, logicalH_);
 
-    if (SDL_Renderer* r = platform_.sdlRenderer()) {
-        SDL_SetRenderLogicalPresentation(
-            r, logicalW_, logicalH_, SDL_LOGICAL_PRESENTATION_LETTERBOX
-        );
-    }
+    g.setLogicalSize(logicalW_, logicalH_);
 
     const int w = logicalW_;
     const int h = logicalH_;
@@ -2966,10 +2921,7 @@ void MovieBlastApp::renderFrame() {
 bool MovieBlastApp::handleBrowserEncodingPillTap(float wx, float wy) {
     if (!browserView_ || addSourceModal_.open) return false;
     const auto& ctrl = browserView_->controller();
-    if (ctrl.isBusy() ||
-        ctrl.focusPane() == kitfs::ui::FocusPane::CredentialsModal ||
-        ctrl.focusPane() == kitfs::ui::FocusPane::ConflictModal ||
-        ctrl.focusPane() == kitfs::ui::FocusPane::ContextMenu) {
+    if (ctrl.hasOverlay()) {
         return false;
     }
 
@@ -3005,10 +2957,7 @@ void MovieBlastApp::renderBrowser(kit2d::Graphics& g, int w, int h) {
     // Subtle clickable/tappable pill showing active KitFS default filename encoding.
     if (!addSourceModal_.open) {
         const auto& ctrl = browserView_->controller();
-        if (!ctrl.isBusy() &&
-            ctrl.focusPane() != kitfs::ui::FocusPane::CredentialsModal &&
-            ctrl.focusPane() != kitfs::ui::FocusPane::ConflictModal &&
-            ctrl.focusPane() != kitfs::ui::FocusPane::ContextMenu) {
+        if (!ctrl.hasOverlay()) {
             std::string keyUpper(kitfs::textEncodingKey(selectedFsEncoding_));
             std::transform(keyUpper.begin(), keyUpper.end(), keyUpper.begin(), [](unsigned char c) {
                 return static_cast<char>(std::toupper(c));
@@ -3298,7 +3247,7 @@ void MovieBlastApp::renderPlayerHud(kit2d::Graphics& g, int w, int h) {
         std::string rightStatus;
         if (seek_.isScrubbing()) {
             if (cecScrubbing_) {
-                rightStatus = "CEC NEXT: " + formatStepSpeedLabel(cecStepper_.nextStep(SDL_GetTicks())) + "  |  OK TO JUMP";
+                rightStatus = "CEC NEXT: " + formatStepSpeedLabel(cecStepper_.nextStep(kit2d::ticks())) + "  |  OK TO JUMP";
             } else if (seekGate_.isAnyHeld()) {
                 const std::string dirArrow = seekGate_.activeDirection() >= 0 ? ">> " : "<< ";
                 rightStatus = "SEEKING " + dirArrow + formatStepSpeedLabel(seekGate_.currentStepSegments()) + "/STEP";
@@ -3379,7 +3328,7 @@ void MovieBlastApp::renderPlayerHud(kit2d::Graphics& g, int w, int h) {
 
         if (cecScrubbing_ || (seekGate_.isAnyHeld() && seekGate_.currentStepSegments() > 1)) {
             const std::string spd = cecScrubbing_
-                ? "NEXT " + formatStepSpeedLabel(cecStepper_.nextStep(SDL_GetTicks()))
+                ? "NEXT " + formatStepSpeedLabel(cecStepper_.nextStep(kit2d::ticks()))
                 : (seekGate_.activeDirection() >= 0 ? ">> " : "<< ") +
                     formatStepSpeedLabel(seekGate_.currentStepSegments());
             const int sw = BitmapFont::measureWidth(spd, 2) + 14;

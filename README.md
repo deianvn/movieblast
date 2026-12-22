@@ -1,6 +1,14 @@
 # MovieBlast
 
-A minimalist, cross-device **TV & Phone** network video player for **SMB/SMBS** shares, **WebDAV/WebDAVS** servers, **FTP/FTPS**, and local storage, powered by **LibVLC 3.x**, **KitFS**, **`kit2d` v0.7**, and **SDL3**.
+A cross-device **TV & Phone** network video player for **SMB/SMBS** shares, **WebDAV/WebDAVS** servers, **FTP/FTPS**, and local storage. LibVLC 3.x handles decoding, KitFS handles file access, and Kit2D handles input and presentation, including video and subtitle textures.
+
+Use KitFS 0.2 and Kit2D 0.7.1 checkouts beside MovieBlast, or set
+`MOVIEBLAST_KITFS_SOURCE_DIR` and `MOVIEBLAST_KIT2D_SOURCE_DIR`. Before the
+Android build, stage the current Kit2D launcher and remote input helper:
+
+```sh
+cmake -DKIT2D_DEPENDENCY_DIR="$PWD/.deps" -DKIT2D_EXTENDED_IMAGES=OFF -P ../kit2d/cmake-modules/PrepareAndroid.cmake
+```
 
 ## Key Features
 
@@ -16,7 +24,7 @@ A minimalist, cross-device **TV & Phone** network video player for **SMB/SMBS** 
   - The timeline is a continuous bar with played/remaining colors and a playhead, without segment dividers.
   - Playback commits a single seek **automatically once you finish seeking** (brief ~0.55s settle after releasing — no `Enter` required; press `Back` to cancel or `Enter` to jump immediately).
 - **Zero-Overshoot Remote Control Seeking**:
-  - OS key-repeat floods (`ev.key.repeat == true`) are completely dropped.
+  - Repeated key events never enqueue additional seek steps.
   - `SeekRepeatGate` tracks only live physical held state with clamped frame deltas (`max 1 step/frame`), so releasing the remote button stops immediately with zero queued seeks running to the end of the file on slow networks.
 - **Multi-Locale Subtitles (`.srt`, MicroDVD `.sub`, SubViewer `.sub`)**:
   - Built-in verified Unicode decoding for **CP1253 (Greek)**, **ISO-8859-7 (Greek)**, **CP1251 (Cyrillic)**, **CP1250**, **CP1252**, **CP1254**, **CP1255**, **CP1256**, **CP1257**, **UTF-8**, and **UTF-16 LE/BE**.

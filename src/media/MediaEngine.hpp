@@ -26,7 +26,7 @@ struct VideoFrame {
     }
 };
 
-// Thread-safe double-buffered video frame handoff from decode thread -> SDL3 UI thread.
+// Thread-safe video frame handoff from the decoder to the Kit2D render thread.
 class VideoFrameBuffer {
 public:
     void publish(std::uint32_t width, std::uint32_t height, const std::uint8_t* rgbaData);
