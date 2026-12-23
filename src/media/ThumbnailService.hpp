@@ -70,6 +70,9 @@ public:
     // Replaces the worker priority queue so the hovered segment (and its neighbors) decode first!
     void requestPrioritySegments(const std::vector<int>& orderedSegments);
 
+    // Diagnostic revision for submitted preview priorities (not individual input events).
+    std::uint64_t priorityRequestRevision() const noexcept { return requestRevision_.load(); }
+
     // Non-blocking O(1) cache lookup. Returns std::nullopt if still loading.
     std::optional<ThumbnailImage> getThumbnail(int segmentIndex) const;
 

@@ -5,7 +5,6 @@ plugins {
 val kit2dAndroidJava = rootProject.file("../.deps/kit2d-android/java")
 val kit2dProguard = rootProject.file("../.deps/kit2d-android/kit2d-events.pro")
 val libvlcStagedDir = rootProject.file("../.deps/libvlc-android")
-val libvlcArm64So = File(libvlcStagedDir, "arm64-v8a/libvlc.so")
 val libvlcIncludeDir = File(libvlcStagedDir, "include")
 
 val libvlcAarConfig = configurations.create("libvlcAar")
@@ -18,9 +17,9 @@ dependencies {
 val extractAndroidLibVlc = tasks.register<Copy>("extractAndroidLibVlc") {
     val aarFile = provider { libvlcAarConfig.singleFile }
     from(aarFile.map { zipTree(it) }) {
-        include("jni/arm64-v8a/libvlc.so")
+        include("jni/arm64-v8a/libvlc.so", "jni/armeabi-v7a/libvlc.so")
         eachFile {
-            relativePath = RelativePath(true, "arm64-v8a", name)
+            relativePath = RelativePath(true, relativePath.segments[1], name)
         }
         includeEmptyDirs = false
     }
@@ -40,7 +39,7 @@ android {
         versionName = "0.1.0"
 
         ndk {
-            abiFilters += setOf("arm64-v8a")
+            abiFilters += setOf("arm64-v8a", "armeabi-v7a")
         }
 
         externalNativeBuild {
@@ -50,7 +49,7 @@ android {
                     "-DANDROID_STL=c++_static",
                     "-DMOVIEBLAST_BUILD_TESTS=OFF",
                     "-DKITFS_ENABLE_CURL=OFF",
-                    "-DMOVIEBLAST_ANDROID_LIBVLC_SO=${libvlcArm64So.absolutePath}",
+                    "-DMOVIEBLAST_ANDROID_LIBVLC_DIR=${libvlcStagedDir.absolutePath}",
                     "-DMOVIEBLAST_ANDROID_VLC_INCLUDE_DIR=${libvlcIncludeDir.absolutePath}"
                 )
             }

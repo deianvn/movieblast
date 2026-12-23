@@ -617,11 +617,10 @@ void MovieBlastApp::tickFrame(float dtSeconds) {
         const auto tickRes = seekGate_.tickWithAutoCommit(dtSeconds, seek_);
         if (tickRes.stepped) {
             hudVisibleTimer_ = 3.2f;
-            if (thumbnails_) {
-                thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
-            }
+            thumbnailRequestPending_ = true;
         }
         if (tickRes.autoCommittedMs.has_value() && engine_) {
+            thumbnailRequestPending_ = false;
             engine_->seekToMs(*tickRes.autoCommittedMs);
             engine_->play();
             lastRenderedSubtitleText_.clear();
@@ -674,6 +673,7 @@ void MovieBlastApp::tickFrame(float dtSeconds) {
             hudVisibleTimer_ = std::max(0.0f, hudVisibleTimer_ - dtSeconds);
         }
 
+        flushThumbnailRequests();
         updateActiveSubtitleTexture();
         if (seek_.isScrubbing()) {
             updateThumbnailTextureForActiveSegment();
@@ -682,6 +682,7 @@ void MovieBlastApp::tickFrame(float dtSeconds) {
 }
 
 void MovieBlastApp::openBrowser(BrowserModeKind mode) {
+    thumbnailRequestPending_ = false;
     browserMode_ = mode;
     addSourceModal_.open = false;
     addSourceModal_.oskOpen = false;
@@ -841,7 +842,7 @@ bool MovieBlastApp::openVideoResource(kitfs::Resource resource, bool fromBeginni
     seek_.reset(initialDur, resumePos);
     if (thumbnails_) {
         thumbnails_->openForMedia(resource, initialDur, core::SegmentSeekController::kDefaultSegmentMs);
-        thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
+        thumbnailRequestPending_ = true;
     }
 
     const auto savedPrefs = config_->moviePrefs(resource.uriString());
@@ -1009,7 +1010,7 @@ bool MovieBlastApp::openDirectStreamUrl(
             initialDur,
             core::SegmentSeekController::kDefaultSegmentMs
         );
-        thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
+        thumbnailRequestPending_ = true;
     }
 
     const auto savedPrefs = config_->moviePrefs(activeMediaKey_);
@@ -1458,6 +1459,7 @@ void MovieBlastApp::setPlaybackMode(core::PlaybackMode mode) {
     const int audioTrack = engine_->currentAudioTrack();
     seekGate_.releaseAll();
     seek_.cancelScrub();
+    thumbnailRequestPending_ = false;
     cecScrubbing_ = false;
     cecPressedMask_ = 0;
     cecStepper_.reset();
@@ -1502,7 +1504,7 @@ void MovieBlastApp::setPlaybackMode(core::PlaybackMode mode) {
         } else {
             thumbnails_->openForDirectUrl(activeDirectUrl_, activeMediaKey_, engine_->durationMs());
         }
-        thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
+        thumbnailRequestPending_ = true;
     }
     auto prefs = config_->moviePrefs(activeMediaKey_).value_or(core::MovieMediaPrefs {});
     prefs.playbackMode = mode;
@@ -1521,6 +1523,7 @@ void MovieBlastApp::setRemoteSeekMode(core::RemoteSeekMode mode) {
     if (!config_) return;
     seekGate_.releaseAll();
     seek_.cancelScrub();
+    thumbnailRequestPending_ = false;
     cecScrubbing_ = false;
     cecPressedMask_ = 0;
     cecStepper_.reset();
@@ -2133,7 +2136,7 @@ void MovieBlastApp::dispatchSeekEdge(int direction, bool pressed, bool discrete)
         cecScrubbing_ = true;
         const int segments = cecStepper_.stepForPress(direction, kit2d::ticks());
         seek_.stepSegment((direction < 0 ? -1 : 1) * segments);
-        if (thumbnails_) thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
+        thumbnailRequestPending_ = true;
         return;
     }
     if (cecScrubbing_ && !pressed) return;
@@ -2142,9 +2145,7 @@ void MovieBlastApp::dispatchSeekEdge(int direction, bool pressed, bool discrete)
         cecPressedMask_ = 0;
     }
     if (seekGate_.onPhysicalDirection(direction, pressed, seek_)) {
-        if (thumbnails_) {
-            thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
-        }
+        thumbnailRequestPending_ = true;
     }
 }
 
@@ -2195,6 +2196,7 @@ void MovieBlastApp::handlePlayerCommand(platform::UiCommand cmd) {
             cecStepper_.reset();
             // Instant commit when explicitly pressing OK/Enter while scrubbing.
             if (auto targetMs = seek_.commitSeek(); targetMs.has_value() && engine_) {
+                thumbnailRequestPending_ = false;
                 seekGate_.releaseAll();
                 engine_->seekToMs(*targetMs);
                 engine_->play();
@@ -2212,6 +2214,7 @@ void MovieBlastApp::handlePlayerCommand(platform::UiCommand cmd) {
             cecStepper_.reset();
             seekGate_.releaseAll();
             seek_.cancelScrub();
+            thumbnailRequestPending_ = false;
         } else {
             closeActiveVideoToBrowser();
         }
@@ -2526,9 +2529,7 @@ void MovieBlastApp::triggerTapSeek(int direction) {
     seekGate_.armAutoCommit();
     seekTapRippleDir_ = direction < 0 ? -1 : +1;
     seekTapRippleTimer_ = 0.75f;
-    if (thumbnails_) {
-        thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
-    }
+    thumbnailRequestPending_ = true;
 }
 
 void MovieBlastApp::scrubTimelineAtX(float wx, int w) {
@@ -2542,9 +2543,7 @@ void MovieBlastApp::scrubTimelineAtX(float wx, int w) {
     seek_.selectSegment(seg);
     seekGate_.armAutoCommit();
     hudVisibleTimer_ = 3.2f;
-    if (thumbnails_) {
-        thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
-    }
+    thumbnailRequestPending_ = true;
 }
 
 void MovieBlastApp::handlePlayerTouch(platform::TouchEventPhase phase, float wx, float wy) {
@@ -2855,6 +2854,12 @@ void MovieBlastApp::updateActiveSubtitleTexture() {
     const auto bmp = subtitles::renderSubtitleUtf8(text,
         static_cast<int>(std::lround(static_cast<float>(maxW) * pixelScale)), fontPx * pixelScale);
     platform_.uploadSubtitle(bmp, pixelScale);
+}
+
+void MovieBlastApp::flushThumbnailRequests() {
+    if (!thumbnailRequestPending_) return;
+    thumbnailRequestPending_ = false;
+    if (thumbnails_) thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
 }
 
 void MovieBlastApp::updateThumbnailTextureForActiveSegment() {

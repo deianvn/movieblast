@@ -16,6 +16,7 @@ set(MOVIEBLAST_KIT2D_SOURCE_DIR "" CACHE PATH "Optional path to local kit2d chec
 set(MOVIEBLAST_KITFS_SOURCE_DIR "" CACHE PATH "Optional path to local kitfs checkout")
 set(MOVIEBLAST_VLC_DIR "" CACHE PATH "Optional path to VLC root (e.g. /Applications/VLC.app/Contents/MacOS)")
 set(MOVIEBLAST_ANDROID_LIBVLC_SO "" CACHE FILEPATH "Optional path to Android libvlc.so extracted from libvlc-all AAR")
+set(MOVIEBLAST_ANDROID_LIBVLC_DIR "" CACHE PATH "Optional path to per-ABI Android libvlc.so directories")
 set(MOVIEBLAST_ANDROID_VLC_INCLUDE_DIR "" CACHE PATH "Optional path to VLC C headers (containing vlc/vlc.h) for Android")
 
 find_package(Threads REQUIRED)
@@ -74,6 +75,9 @@ set(MOVIEBLAST_VLC_PLUGINS_DIR "")
 
 if(MOVIEBLAST_ENABLE_LIBVLC)
     if(ANDROID)
+        if(MOVIEBLAST_ANDROID_LIBVLC_DIR)
+            set(MOVIEBLAST_ANDROID_LIBVLC_SO "${MOVIEBLAST_ANDROID_LIBVLC_DIR}/${ANDROID_ABI}/libvlc.so")
+        endif()
         if(MOVIEBLAST_ANDROID_LIBVLC_SO AND EXISTS "${MOVIEBLAST_ANDROID_LIBVLC_SO}" AND
            MOVIEBLAST_ANDROID_VLC_INCLUDE_DIR AND EXISTS "${MOVIEBLAST_ANDROID_VLC_INCLUDE_DIR}/vlc/vlc.h")
             add_library(movieblast_android_vlc SHARED IMPORTED)

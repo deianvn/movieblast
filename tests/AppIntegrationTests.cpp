@@ -241,6 +241,8 @@ void testEndToEndSmbRegisterBrowseNetflixSeekAndGreekSubtitles() {
     MB_REQUIRE(app.seekController().targetTimeMs() == 40000, "Target segment is 00:40");
     MB_REQUIRE(mockEng->seekHistory().empty(), "ZERO seeks sent to player while choosing segment!");
 
+    app.tickFrame(0.016f); // Submit the final target after all four input events.
+
     // Wait briefly (< 0.55s settle) for async 10-second preview thumbnail for segment 4 and render scrub card!
     for (int i = 0; i < 20; ++i) {
         if (app.thumbnailService().getThumbnail(4).has_value()) break;
@@ -803,6 +805,9 @@ void testPhoneMobileBrowserAndLeftRightTapSeekControls() {
     {
         kitfs::FileSystem seed;
         MB_REQUIRE(seed.localResource(moviesDir / "Action.mkv").writeText("MKV").ok(), "Write Action.mkv");
+        for (int i = 0; i < 24; ++i)
+            MB_REQUIRE(seed.localResource(moviesDir / ("Movie_" + std::to_string(i) + ".mkv")).writeText("MKV").ok(),
+                       "Write scroll fixture");
         MB_REQUIRE(
             seed.localResource(moviesDir / "Action.srt")
                 .writeText("1\r\n00:00:05,000 --> 00:00:50,000\r\nHello Mobile!\r\n").ok(),
@@ -841,6 +846,22 @@ void testPhoneMobileBrowserAndLeftRightTapSeekControls() {
     app.dispatchTouch(TouchEventPhase::Down, 220.0f, 30.0f);
     app.dispatchTouch(TouchEventPhase::Up, 220.0f, 30.0f);
     MB_REQUIRE(app.browserController()->focusPane() == kitfs::ui::FocusPane::FileList, "Dismissed mobile sheet");
+
+    app.dispatchTouch(TouchEventPhase::Down, 220.0f, 520.0f);
+    app.tickFrame(0.016f);
+    app.dispatchTouch(TouchEventPhase::Move, 220.0f, 480.0f);
+    app.dispatchTouch(TouchEventPhase::Up, 220.0f, 480.0f);
+    const int releasedOffset = app.browserController()->scrollOffset();
+    app.tickFrame(0.1f);
+    MB_REQUIRE(app.browserController()->scrollOffset() > releasedOffset, "Phone flick coasts in MovieBlast's browser");
+    app.dispatchTouch(TouchEventPhase::Down, 220.0f, 400.0f);
+    const int stoppedOffset = app.browserController()->scrollOffset();
+    app.dispatchTouch(TouchEventPhase::Up, 220.0f, 400.0f);
+    app.tickFrame(0.1f);
+    MB_REQUIRE(app.browserController()->scrollOffset() == stoppedOffset, "Touch stopped MovieBlast browser momentum");
+    MB_REQUIRE(app.currentScreen() == AppScreen::Browser, "Stopping momentum did not play a movie");
+    app.browserController()->scrollByRows(-app.browserController()->scrollOffset());
+    app.renderSingleFrame();
 
     // Tap Action.mkv in KitFS mobile browser -> launches video player!
     app.dispatchTouch(TouchEventPhase::Down, 220.0f, movieRowY);
@@ -1492,7 +1513,65 @@ void testFileBlastFallbackAfterAsynchronousOpenFailure() {
     std::filesystem::remove_all(root);
 }
 
+void testPreviewRequestsAreBatchedAfterInputAndDroppedOnCancelOrCommit() {
+    const auto root = std::filesystem::temp_directory_path() / "movieblast_preview_batch_test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    LaunchOptions options;
+    options.dataDirOverride = root;
+    options.hidden = true;
+    options.useMockEngine = true;
+    MovieBlastApp app;
+    std::string error;
+    MB_REQUIRE(app.initialize(options, &error), "Initialize preview batching: " + error);
+    const auto video = app.fileSystem().localResource(root / "movie.mkv");
+    MB_REQUIRE(video.writeText("FAKE_VIDEO").ok(), "Write preview batching fixture");
+    MB_REQUIRE(app.openVideoResource(video), "Open preview batching movie");
+    auto* engine = dynamic_cast<MockMediaEngine*>(app.mediaEngine());
+    MB_REQUIRE(engine, "Mock engine active");
+    app.tickFrame(0.016f);
+    for (const bool discrete : {false, true}) {
+        app.setRemoteSeekMode(discrete ? movieblast::core::RemoteSeekMode::Cec : movieblast::core::RemoteSeekMode::Normal);
+        auto press = [&] {
+            app.dispatchSeekEdge(+1, true, discrete);
+            app.dispatchSeekEdge(+1, false, discrete);
+        };
+        const auto revision = app.thumbnailService().priorityRequestRevision();
+        const auto seeks = engine->seekHistory().size();
+        for (int i = 0; i < 12; ++i) press();
+        const auto target = app.seekController().targetSegment();
+        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == revision,
+                   "Input batches do not submit any thumbnail work");
+        MB_REQUIRE(!app.seekRepeatGate().isAnyHeld(), "Release is processed before preview work");
+        app.tickFrame(0.016f);
+        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == revision + 1,
+                   "One frame submits exactly one request for the final target");
+        MB_REQUIRE(app.seekController().targetSegment() == target && engine->seekHistory().size() == seeks,
+                   "Frame preserves the chosen target without seeking the playback decoder");
+        MB_REQUIRE(movieblast::test::waitFor([&] { return app.thumbnailService().getThumbnail(target).has_value(); }),
+                   "The final target thumbnail is loaded");
+        app.tickFrame(0.016f);
+        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == revision + 1,
+                   "Idle frames do not resubmit preview priorities");
+        app.dispatchCommand(UiCommand::Back);
+        const auto afterPreview = app.thumbnailService().priorityRequestRevision();
+        press();
+        app.dispatchCommand(UiCommand::Back);
+        app.tickFrame(0.016f);
+        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == afterPreview && engine->seekHistory().size() == seeks,
+                   "Cancel in the input batch drops the pending preview and does not seek");
+        press();
+        app.dispatchCommand(UiCommand::Confirm);
+        app.tickFrame(0.016f);
+        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == afterPreview && engine->seekHistory().size() == seeks + 1,
+                   "Commit in the input batch seeks once and drops the unused preview");
+    }
+    app.shutdown();
+    std::filesystem::remove_all(root);
+}
+
 void runAll() {
+    testPreviewRequestsAreBatchedAfterInputAndDroppedOnCancelOrCommit();
     testMovieBrowserFiltersAndCustomPlaybackActions();
     testSubtitleDensityUsesPhysicalPixels();
     testNormalKeepsHoldSeekingForHdmiRemotes();

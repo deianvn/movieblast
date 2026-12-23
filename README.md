@@ -83,7 +83,7 @@ is no automatic commit in this mode, and Up/Down keep their existing menu action
 
 ### Phone / Touchscreen (`--phone` or Android Phone)
 
-- **KitFS Mobile Browser** (`kitfs::ui::LayoutMode::Phone`): tap folders/videos to open, drag vertically to scroll, tap `< BACK` to go up, hold finger (`~0.45s`) over any file/folder for the **Context Actions Sheet** (including ZIP/RAR Extract).
+- **KitFS Mobile Browser** (`kitfs::ui::LayoutMode::Phone`): tap folders/videos to open, drag vertically for pixel-smooth scrolling, flick to coast with decelerating momentum, tap `< BACK` to go up, hold finger (`~0.45s`) over any file/folder for the **Context Actions Sheet** (including ZIP/RAR Extract). Touching a coasting list stops it without opening a video.
 - **Video Playback**:
   - **Double-Tap Left Side** (`< 35%` width): seek backward `-10s` (follow-up taps while scrubbing stack `-20s`, `-30s`, ... with preview thumbnail and auto-jump once you stop tapping; hold to accelerate).
   - **Double-Tap Right Side** (`> 65%` width): seek forward `+10s` (follow-up taps while scrubbing stack `+20s`, `+30s`, ... with preview thumbnail and auto-jump; hold to accelerate).
@@ -98,8 +98,12 @@ is no automatic commit in this mode, and Up/Down keep their existing menu action
 Playback open/close, seeking, play/pause, volume, track queries and fallback run on
 the playback worker. UI calls return immediately, even while the backend is busy;
 pending seek targets are replaced with the newest target. Preview loading uses its
-own worker and cancellation revision, and stopping/replacing a preview does not
-join that worker on the controls thread. Worker joins happen only at final shutdown.
+own worker and cancellation revision. Input handlers only update the scrub target
+and mark preview work pending; after input and hold-repeat processing, each UI
+frame submits at most one preview request for the final target. Cancelling or
+committing before submission drops that pending preview. Stopping/replacing a
+preview does not join that worker on the controls thread. Worker joins happen
+only at final shutdown.
 Android preview decoding runs at lower priority to leave CPU time for controls and
 playback. The ten-second seek grid remains available behind the continuous timeline.
 
@@ -139,6 +143,9 @@ Launch directly, preview Phone mode on desktop, or pre-mount an SMB/WebDAVS shar
 ```
 
 ### Android (Phone & Android TV, with LibVLC)
+
+The debug APK is universal: ARM64 (`arm64-v8a`) and ARM32 (`armeabi-v7a`),
+with the matching LibVLC native library linked and packaged for each ABI.
 
 ```sh
 cd android

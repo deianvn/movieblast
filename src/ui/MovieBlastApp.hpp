@@ -232,6 +232,7 @@ private:
     std::vector<media::MediaTrackInfo> selectableAudioTracks() const;
     void updateActiveSubtitleTexture();
     void updateThumbnailTextureForActiveSegment();
+    void flushThumbnailRequests();
 
     void renderFrame();
     void renderBrowser(kit2d::Graphics& g, int w, int h);
@@ -261,6 +262,8 @@ private:
     std::unique_ptr<media::ThumbnailService> thumbnails_;
     core::SegmentSeekController seek_ { core::SegmentSeekController::kDefaultSegmentMs };
     core::SeekRepeatGate seekGate_;
+    // Input only marks work; tickFrame submits the final target once per frame.
+    bool thumbnailRequestPending_ { false };
 
     AppScreen screen_ { AppScreen::Browser };
     PlayerOverlay overlay_ { PlayerOverlay::None };
