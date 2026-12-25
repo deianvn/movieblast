@@ -170,20 +170,22 @@ void testIncrementalSeekSpeedAccelerationAndAutoCommit() {
 
 void testCecRapidClicksAccelerateAndResetForFineAdjustment() {
     CecSeekStepper stepper;
-    constexpr int expected[] = { 1, 1, 1, 2, 2, 2, 3, 3, 3, 6, 6, 6, 6, 6, 6 };
+    constexpr int expected[] = { 1, 1, 3, 6, 30, 30, 30 };
     std::uint64_t time = 1000;
     for (const int step : expected) {
-        MB_REQUIRE(stepper.stepForPress(+1, time) == step, "Three clicks per 10/20/30-second tier, capped at 60 seconds");
+        MB_REQUIRE(stepper.stepForPress(+1, time) == step, "Compatibility steps follow 10, 10, 30, 60, 300s max pattern");
         time += 150;
     }
     MB_REQUIRE(stepper.stepForPress(-1, time) == 1, "Reversing direction restores 10-second precision");
     MB_REQUIRE(stepper.stepForPress(-1, time + 100) == 1, "Second reverse click remains 10 seconds");
-    MB_REQUIRE(stepper.stepForPress(-1, time + 200) == 1, "Third reverse click remains 10 seconds");
-    MB_REQUIRE(stepper.stepForPress(-1, time + 300) == 2, "Fourth click increases gently to twenty seconds");
-    MB_REQUIRE(stepper.nextStep(time + 1200) == 1, "A quiet interval shows the fine next step");
-    MB_REQUIRE(stepper.stepForPress(-1, time + 1200) == 1, "A 900ms pause resets acceleration");
+    MB_REQUIRE(stepper.stepForPress(-1, time + 200) == 3, "Third reverse click advances to 30 seconds");
+    MB_REQUIRE(stepper.stepForPress(-1, time + 300) == 6, "Fourth reverse click advances to 60 seconds");
+    MB_REQUIRE(stepper.stepForPress(-1, time + 400) == 30, "Fifth reverse click reaches 300-second max");
+    MB_REQUIRE(stepper.stepForPress(-1, time + 500) == 30, "Further clicks stay capped at 300 seconds");
+    MB_REQUIRE(stepper.nextStep(time + 1500) == 1, "A quiet interval shows the fine next step");
+    MB_REQUIRE(stepper.stepForPress(-1, time + 1500) == 1, "A 900ms pause resets acceleration");
     stepper.reset();
-    MB_REQUIRE(stepper.stepForPress(+1, time + 1300) == 1, "A new seek session starts at 10 seconds");
+    MB_REQUIRE(stepper.stepForPress(+1, time + 1600) == 1, "A new seek session starts at 10 seconds");
 }
 
 void runAll() {

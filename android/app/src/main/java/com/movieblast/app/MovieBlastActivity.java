@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.graphics.PixelFormat;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -12,7 +13,10 @@ import android.os.Environment;
 import android.provider.Settings;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.SurfaceView;
+import android.widget.RelativeLayout;
 import org.kit2d.Kit2DActivity;
+import org.videolan.libvlc.AWindow;
 
 public final class MovieBlastActivity extends Kit2DActivity {
     private static final int REQ_LEGACY_STORAGE = 1001;
@@ -20,11 +24,31 @@ public final class MovieBlastActivity extends Kit2DActivity {
     private boolean promptedAllFilesAccess = false;
     private final Object handoffLock = new Object();
     private String[] pendingHandoff = null;
+    private final Object videoWindowLock = new Object();
+    private static final class PlaybackVideoWindow extends AWindow {
+        private volatile int surfaceGeneration;
+
+        PlaybackVideoWindow(SurfaceCallback callback) {
+            super(callback);
+        }
+    }
+
+    private PlaybackVideoWindow videoWindow;
+    private SurfaceView videoSurface;
+    private SurfaceView subtitleSurface;
+    private boolean videoSurfaceReady;
+    private int videoWidth;
+    private int videoHeight;
+    private int visibleVideoWidth;
+    private int visibleVideoHeight;
+    private int videoSarNum = 1;
+    private int videoSarDen = 1;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         captureLaunchIntent(getIntent());
         super.onCreate(savedInstanceState);
+        createVideoWindow();
 
         // Keep screen awake during video playback
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -58,8 +82,107 @@ public final class MovieBlastActivity extends Kit2DActivity {
             });
             contentView().requestApplyInsets();
         }
-
         ensureStoragePermission();
+    }
+
+    private void createVideoWindow() {
+        videoSurface = new SurfaceView(this);
+        videoSurface.setFocusable(false);
+        RelativeLayout.LayoutParams params = new RelativeLayout.LayoutParams(
+                RelativeLayout.LayoutParams.MATCH_PARENT, RelativeLayout.LayoutParams.MATCH_PARENT);
+        params.addRule(RelativeLayout.CENTER_IN_PARENT);
+        mLayout.addView(videoSurface, 0, params);
+        subtitleSurface = new SurfaceView(this);
+        subtitleSurface.setFocusable(false);
+        subtitleSurface.setZOrderMediaOverlay(true);
+        subtitleSurface.getHolder().setFormat(PixelFormat.TRANSLUCENT);
+        mLayout.addView(subtitleSurface, 1, new RelativeLayout.LayoutParams(params));
+        mSurface.setZOrderOnTop(true);
+        mSurface.getHolder().setFormat(PixelFormat.TRANSLUCENT);
+        videoWindow = new PlaybackVideoWindow(new AWindow.SurfaceCallback() {
+            @Override
+            public void onSurfacesCreated(AWindow window) {
+                android.util.Log.i("MovieBlastVideo", "Native video surface ready");
+                synchronized (videoWindowLock) {
+                    videoSurfaceReady = true;
+                    videoWindow.surfaceGeneration = Math.abs(videoWindow.surfaceGeneration) + 1;
+                    videoWindowLock.notifyAll();
+                }
+            }
+
+            @Override
+            public void onSurfacesDestroyed(AWindow window) {
+                synchronized (videoWindowLock) {
+                    videoSurfaceReady = false;
+                    videoWindow.surfaceGeneration = -Math.abs(videoWindow.surfaceGeneration);
+                }
+            }
+        });
+        attachVideoWindow();
+        mLayout.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop)
+                layoutVideoWindow();
+        });
+    }
+
+    private void attachVideoWindow() {
+        videoWindow.setVideoView(videoSurface);
+        videoWindow.setSubtitlesView(subtitleSurface);
+        videoWindow.attachViews((window, width, height, visibleWidth, visibleHeight, sarNum, sarDen) -> {
+            videoWidth = width;
+            videoHeight = height;
+            visibleVideoWidth = visibleWidth;
+            visibleVideoHeight = visibleHeight;
+            videoSarNum = sarNum > 0 ? sarNum : 1;
+            videoSarDen = sarDen > 0 ? sarDen : 1;
+            layoutVideoWindow();
+        });
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (videoWindow != null && !videoWindow.areViewsAttached()) attachVideoWindow();
+    }
+
+    private void layoutVideoWindow() {
+        final int width = mLayout.getWidth();
+        final int height = mLayout.getHeight();
+        if (width <= 0 || height <= 0) return;
+        videoWindow.setWindowSize(width, height);
+        if (videoWidth <= 0 || videoHeight <= 0 || visibleVideoWidth <= 0 || visibleVideoHeight <= 0) return;
+        final double aspect = (double) visibleVideoWidth * videoSarNum / visibleVideoHeight / videoSarDen;
+        int displayWidth = width;
+        int displayHeight = (int) Math.round(width / aspect);
+        if (displayHeight > height) {
+            displayHeight = height;
+            displayWidth = (int) Math.round(height * aspect);
+        }
+        RelativeLayout.LayoutParams params = new RelativeLayout.LayoutParams(displayWidth, displayHeight);
+        params.addRule(RelativeLayout.CENTER_IN_PARENT);
+        videoSurface.setLayoutParams(params);
+        videoSurface.getHolder().setFixedSize(videoWidth, videoHeight);
+        subtitleSurface.setLayoutParams(new RelativeLayout.LayoutParams(params));
+        subtitleSurface.getHolder().setFixedSize(videoWidth, videoHeight);
+    }
+
+    // Called on the playback worker; waiting never blocks controls or rendering.
+    public AWindow acquireVideoWindow() throws InterruptedException {
+        final long deadline = android.os.SystemClock.uptimeMillis() + 5000;
+        synchronized (videoWindowLock) {
+            while (!videoSurfaceReady) {
+                long remaining = deadline - android.os.SystemClock.uptimeMillis();
+                if (remaining <= 0) throw new IllegalStateException("Android video surface is not ready");
+                videoWindowLock.wait(remaining);
+            }
+            return videoWindow;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        if (videoWindow != null && videoWindow.areViewsAttached()) videoWindow.detachViews();
     }
 
     @Override
@@ -188,10 +311,11 @@ public final class MovieBlastActivity extends Kit2DActivity {
     @Override
     protected String[] getLibraries() {
         String[] runtime = super.getLibraries();
-        String[] libraries = new String[runtime.length + 2];
+        String[] libraries = new String[runtime.length + 3];
         libraries[0] = "c++_shared";
         libraries[1] = "vlc";
-        System.arraycopy(runtime, 0, libraries, 2, runtime.length);
+        libraries[2] = "vlcjni";
+        System.arraycopy(runtime, 0, libraries, 3, runtime.length);
         return libraries;
     }
 

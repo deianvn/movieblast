@@ -9,9 +9,34 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <kit2d/platform/android/Activity.hpp>
 #endif
 
 namespace movieblast::media {
+
+#if defined(__ANDROID__)
+namespace {
+kitfs::Result<jobject> acquireAndroidVideoWindow() {
+    auto* env = kit2d::android::environment();
+    if (!env) return kitfs::Error::make(kitfs::ErrorCode::IoError, "Android JNI environment is unavailable");
+    auto activity = kit2d::android::activity();
+    if (!activity) return kitfs::Error::make(kitfs::ErrorCode::IoError, "Android activity is unavailable");
+    auto cls = env->GetObjectClass(activity);
+    auto method = cls ? env->GetMethodID(cls, "acquireVideoWindow", "()Lorg/videolan/libvlc/AWindow;") : nullptr;
+    auto window = method ? env->CallObjectMethod(activity, method) : nullptr;
+    auto result = window && !env->ExceptionCheck() ? env->NewGlobalRef(window) : nullptr;
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+    }
+    if (window) env->DeleteLocalRef(window);
+    if (cls) env->DeleteLocalRef(cls);
+    env->DeleteLocalRef(activity);
+    if (!result) return kitfs::Error::make(kitfs::ErrorCode::IoError, "Android video surface could not be attached");
+    return result;
+}
+}
+#endif
 
 void VlcMediaEngine::StreamOpaque::cancelAll() {
     shuttingDown.store(true, std::memory_order_release);
@@ -37,11 +62,9 @@ VlcMediaEngine::VlcMediaEngine(std::shared_ptr<VideoFrameBuffer> frames) : video
         "--file-caching=600",
         "--avcodec-fast",
 #if defined(__ANDROID__)
-        // LibVLC's Android MediaCodec decoder outputs opaque GPU surfaces that vmem (RGBA callbacks)
-        // cannot read. Force FFmpeg/avcodec software decoding into RGBA and OpenSLES audio output.
-        "--codec=avcodec,all",
+        "--codec=mediacodec_ndk,mediacodec_jni,avcodec,all",
         "--avcodec-hw=none",
-        "--no-mediacodec-dr",
+        "--mediacodec-dr",
         "--avcodec-threads=4",
         "--aout=opensles_android",
 #endif
@@ -146,22 +169,8 @@ unsigned VlcMediaEngine::videoFormatSetupCb(
     std::memcpy(chroma, "RGBA", 4);
     unsigned w = *width;
     unsigned h = *height;
-#if defined(__ANDROID__)
-    // Cap software-decoded RGBA surface to 1920x1080 on mobile to keep playback smooth & low-memory.
-    constexpr unsigned kMaxW = 1920u;
-    constexpr unsigned kMaxH = 1080u;
-    if (w > kMaxW || h > kMaxH) {
-        const double sx = static_cast<double>(kMaxW) / static_cast<double>(w);
-        const double sy = static_cast<double>(kMaxH) / static_cast<double>(h);
-        const double s = std::min(sx, sy);
-        w = std::max(2u, static_cast<unsigned>(w * s) & ~1u);
-        h = std::max(2u, static_cast<unsigned>(h * s) & ~1u);
-        *width = w;
-        *height = h;
-    }
-#endif
-    *pitches = w * 4u;
-    *lines = h;
+    pitches[0] = w * 4u;
+    lines[0] = h;
 
     std::lock_guard<std::mutex> lock(self->decodeMutex_);
     self->frameWidth_ = w;
@@ -182,7 +191,7 @@ void VlcMediaEngine::videoFormatCleanupCb(void* opaque) {
 void* VlcMediaEngine::videoLockCb(void* opaque, void** planes) {
     auto* self = static_cast<VlcMediaEngine*>(opaque);
     self->decodeMutex_.lock();
-    *planes = self->decodeBuffer_.data();
+    planes[0] = self->decodeBuffer_.data();
     return nullptr;
 }
 
@@ -323,6 +332,36 @@ bool VlcMediaEngine::startPlayerForCurrentMedia(std::string* errorOut) {
         return false;
     }
 
+#if defined(__ANDROID__)
+    auto window = acquireAndroidVideoWindow();
+    if (!window) {
+        const auto error = window.error().message;
+        close();
+        if (errorOut) *errorOut = error;
+        std::lock_guard lock(stateMutex_);
+        lastError_ = error;
+        return false;
+    }
+    androidVideoWindow_ = *window;
+    auto* env = kit2d::android::environment();
+    auto windowClass = env->GetObjectClass(androidVideoWindow_);
+    androidSurfaceGenerationField_ = windowClass ? env->GetFieldID(windowClass, "surfaceGeneration", "I") : nullptr;
+    if (windowClass) env->DeleteLocalRef(windowClass);
+    if (!androidSurfaceGenerationField_ || env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        close();
+        const std::string error = "Android video surface lifecycle bridge is unavailable";
+        if (errorOut) *errorOut = error;
+        std::lock_guard lock(stateMutex_);
+        lastError_ = error;
+        return false;
+    }
+    androidSurfaceGeneration_ = env->GetIntField(androidVideoWindow_, androidSurfaceGenerationField_);
+    libvlc_media_player_set_android_context(player_, androidVideoWindow_);
+    lastStatsAt_ = std::chrono::steady_clock::now();
+    __android_log_print(ANDROID_LOG_INFO, "MovieBlastVLC", "Using native Android video surface");
+#else
     libvlc_video_set_format_callbacks(
         player_,
         &VlcMediaEngine::videoFormatSetupCb,
@@ -335,6 +374,7 @@ bool VlcMediaEngine::startPlayerForCurrentMedia(std::string* errorOut) {
         &VlcMediaEngine::videoDisplayCb,
         this
     );
+#endif
     libvlc_audio_set_volume(player_, volume_);
 
     if (libvlc_media_player_play(player_) != 0) {
@@ -366,9 +406,21 @@ void VlcMediaEngine::close() {
     }
     if (player_) {
         libvlc_media_player_stop(player_);
+#if defined(__ANDROID__)
+        libvlc_media_player_set_android_context(player_, nullptr);
+#endif
         libvlc_media_player_release(player_);
         player_ = nullptr;
     }
+#if defined(__ANDROID__)
+    if (androidVideoWindow_) {
+        kit2d::android::environment()->DeleteGlobalRef(androidVideoWindow_);
+        androidVideoWindow_ = nullptr;
+    }
+    androidSurfaceGenerationField_ = nullptr;
+    androidSurfaceGeneration_ = 0;
+    suspendedVideoTrack_ = -1;
+#endif
     if (media_) {
         libvlc_media_release(media_);
         media_ = nullptr;
@@ -421,6 +473,42 @@ void VlcMediaEngine::seekToMs(std::int64_t timeMs) {
 
 void VlcMediaEngine::update() {
     if (!player_) return;
+#if defined(__ANDROID__)
+    const int surfaceGeneration = kit2d::android::environment()->GetIntField(
+        androidVideoWindow_, androidSurfaceGenerationField_);
+    if (surfaceGeneration < 0 && surfaceGeneration != androidSurfaceGeneration_) {
+        const int track = libvlc_video_get_track(player_);
+        if (track >= 0) {
+            if (libvlc_video_set_track(player_, -1) == 0) {
+                suspendedVideoTrack_ = track;
+            } else {
+                __android_log_print(ANDROID_LOG_ERROR, "MovieBlastVLC", "Failed to suspend the destroyed video surface");
+                playbackNotice_ = "Android video surface could not be suspended";
+            }
+        }
+        androidSurfaceGeneration_ = surfaceGeneration;
+    } else if (surfaceGeneration > 0 && surfaceGeneration != androidSurfaceGeneration_) {
+        const int track = suspendedVideoTrack_ >= 0 ? suspendedVideoTrack_ : libvlc_video_get_track(player_);
+        const bool disabled = suspendedVideoTrack_ >= 0 || track < 0 || libvlc_video_set_track(player_, -1) == 0;
+        if (track >= 0 && (!disabled || libvlc_video_set_track(player_, track) != 0)) {
+            std::lock_guard lock(stateMutex_);
+            lastError_ = "Android video surface could not be restored";
+            playbackNotice_ = lastError_;
+            __android_log_print(ANDROID_LOG_ERROR, "MovieBlastVLC", "%s", lastError_.c_str());
+        }
+        suspendedVideoTrack_ = -1;
+        androidSurfaceGeneration_ = surfaceGeneration;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (media_ && now - lastStatsAt_ >= std::chrono::seconds(5)) {
+        libvlc_media_stats_t stats {};
+        if (libvlc_media_get_stats(media_, &stats))
+            __android_log_print(ANDROID_LOG_INFO, "MovieBlastVLC",
+                "Playback frames: decoded=%d displayed=%d dropped=%d",
+                stats.i_decoded_video, stats.i_displayed_pictures, stats.i_lost_pictures);
+        lastStatsAt_ = now;
+    }
+#endif
     if (inputFailed()) {
         if (playbackMode_ == core::PlaybackMode::Auto && !fallbackAttempted_) {
             retryWithOtherReader();

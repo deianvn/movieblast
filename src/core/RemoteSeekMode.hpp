@@ -61,8 +61,8 @@ private:
     bool expired(std::uint64_t nowMs) const noexcept {
         return nowMs < lastPressMs_ || nowMs - lastPressMs_ >= kBurstGapMs;
     }
-    // Three precise clicks at each tier, then at most one minute per click.
-    static constexpr std::array<int, 10> kSteps { 1, 1, 1, 2, 2, 2, 3, 3, 3, 6 };
+    // Compatibility mode step pattern: 10s, 10s, 30s, 60s, 300s (max 5 minutes per press).
+    static constexpr std::array<int, 5> kSteps { 1, 1, 3, 6, 30 };
     int direction_ { 0 };
     std::size_t nextIndex_ { 0 };
     std::uint64_t lastPressMs_ { 0 };

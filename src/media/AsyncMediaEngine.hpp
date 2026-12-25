@@ -22,6 +22,7 @@ public:
     void setPlaybackMode(core::PlaybackMode mode) override;
     std::string playbackModeDescription() const override;
     std::string takePlaybackNotice() override;
+    bool usesNativeVideoOutput() const noexcept override { return snapshot()->nativeVideo; }
     bool openResource(kitfs::Resource resource, std::string* errorOut = nullptr) override;
     bool openDirectUrl(const std::string& url, std::string* errorOut = nullptr) override;
     void close() override;
@@ -48,6 +49,7 @@ public:
 private:
     struct Snapshot {
         PlaybackState state { PlaybackState::Idle };
+        bool nativeVideo { false };
         std::int64_t position { 0 }, duration { 0 };
         double fps { 0 };
         int audio { -1 }, subtitle { -1 };

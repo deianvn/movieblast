@@ -15,6 +15,10 @@ dependencies {
 }
 
 val extractAndroidLibVlc = tasks.register<Copy>("extractAndroidLibVlc") {
+    outputs.files(
+        File(libvlcStagedDir, "arm64-v8a/libvlc.so"),
+        File(libvlcStagedDir, "armeabi-v7a/libvlc.so")
+    )
     val aarFile = provider { libvlcAarConfig.singleFile }
     from(aarFile.map { zipTree(it) }) {
         include("jni/arm64-v8a/libvlc.so", "jni/armeabi-v7a/libvlc.so")
@@ -48,7 +52,8 @@ android {
                 arguments += listOf(
                     "-DANDROID_STL=c++_static",
                     "-DMOVIEBLAST_BUILD_TESTS=OFF",
-                    "-DKITFS_ENABLE_CURL=OFF",
+                    "-DKITFS_ENABLE_CURL=ON",
+                    "-DKITFS_FETCH_CURL=ON",
                     "-DMOVIEBLAST_ANDROID_LIBVLC_DIR=${libvlcStagedDir.absolutePath}",
                     "-DMOVIEBLAST_ANDROID_VLC_INCLUDE_DIR=${libvlcIncludeDir.absolutePath}"
                 )

@@ -6,8 +6,12 @@
 #include "media/MediaEngine.hpp"
 
 #include <vlc/vlc.h>
+#if defined(__ANDROID__)
+#include <jni.h>
+#endif
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -17,8 +21,8 @@
 namespace movieblast::media {
 
 // LibVLC 3.x playback engine streaming directly from KitFS (SMB/SMBS, WebDAV/WebDAVS, FTP, Local)
-// via libvlc_media_new_callbacks + BufferedVfsStream, delivering decoded RGBA video frames to
-// VideoFrameBuffer while using LibVLC's native low-latency audio output and multi-format codecs.
+// via libvlc_media_new_callbacks + BufferedVfsStream. Android renders to native surfaces;
+// desktop delivers RGBA frames to VideoFrameBuffer. Audio and codecs remain in LibVLC.
 class VlcMediaEngine final : public IMediaEngine {
 public:
     explicit VlcMediaEngine(std::shared_ptr<VideoFrameBuffer> frames = std::make_shared<VideoFrameBuffer>());
@@ -28,6 +32,13 @@ public:
     VlcMediaEngine& operator=(const VlcMediaEngine&) = delete;
 
     bool isInitialized() const noexcept { return vlc_ != nullptr; }
+    bool usesNativeVideoOutput() const noexcept override {
+#if defined(__ANDROID__)
+        return true;
+#else
+        return false;
+#endif
+    }
 
     void setPlaybackMode(core::PlaybackMode mode) override { playbackMode_ = mode; }
     std::string playbackModeDescription() const override { return usingFfmpegDemux_ ? "VLC + FFmpeg" : "VLC"; }
@@ -105,6 +116,13 @@ private:
     libvlc_instance_t* vlc_ { nullptr };
     libvlc_media_player_t* player_ { nullptr };
     libvlc_media_t* media_ { nullptr };
+#if defined(__ANDROID__)
+    jobject androidVideoWindow_ { nullptr };
+    jfieldID androidSurfaceGenerationField_ { nullptr };
+    int androidSurfaceGeneration_ { 0 };
+    int suspendedVideoTrack_ { -1 };
+    std::chrono::steady_clock::time_point lastStatsAt_;
+#endif
     std::shared_ptr<StreamOpaque> streamOpaque_;
 
     mutable std::mutex stateMutex_;

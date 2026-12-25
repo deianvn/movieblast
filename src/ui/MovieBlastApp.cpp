@@ -2895,7 +2895,8 @@ void MovieBlastApp::renderFrame() {
     const int w = logicalW_;
     const int h = logicalH_;
 
-    g.setColor(0, 0, 0, 255);
+    const bool nativeVideo = screen_ == AppScreen::Player && engine_ && engine_->usesNativeVideoOutput();
+    g.setColor(0, 0, 0, nativeVideo ? 0 : 255);
     g.clear();
 
     if (screen_ == AppScreen::Browser) {
@@ -3141,7 +3142,7 @@ void MovieBlastApp::renderPlayer(kit2d::Graphics& g, int w, int h) {
             dstW = static_cast<int>(static_cast<float>(h) * aspect);
         }
         platform_.renderVideoFrame((w - dstW) / 2, (h - dstH) / 2, dstW, dstH);
-    } else {
+    } else if (!(engine_ && engine_->usesNativeVideoOutput())) {
         BitmapFont::drawTextCentered(g, "LOADING STREAM...", w / 2, h / 2 - 14, 3, 186, 194, 208);
     }
 

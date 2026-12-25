@@ -122,11 +122,29 @@ void testPublishedVideoFramesRemainImmutable() {
     MB_REQUIRE(!frames.acquireLatest(last), "Clear removes the published frame without invalidating existing readers");
 }
 
+void testNativeVideoOutputFollowsPlaybackAndClose() {
+    const auto control = std::make_shared<SlowPlaybackControl>();
+    control->nativeVideo = true;
+    AsyncMediaEngine engine([control](auto) { return std::make_unique<SlowMediaBackend>(control); });
+    ReleasePlaybackGates cleanup {control};
+    engine.openDirectUrl("test://native");
+    MB_REQUIRE(waitFor([&] { return engine.usesNativeVideoOutput(); }),
+               "Native output must be visible to the UI without querying the playback thread");
+    engine.pause();
+    MB_REQUIRE(waitFor([&] { return engine.state() == PlaybackState::Paused; }) && engine.usesNativeVideoOutput(),
+               "Pausing must keep the native video visible beneath the controls");
+    control->close.block();
+    engine.close();
+    MB_REQUIRE(!engine.usesNativeVideoOutput(), "Closing must restore an opaque UI before backend teardown completes");
+    MB_REQUIRE(!control->wrongThread, "Native output queries must stay on the playback worker");
+}
+
 void runAll() {
     testSlowOpenDoesNotBlockControlsAndSupersededSourcesDoNotPublish();
     testBlockedSeekKeepsOnlyLatestTargetAndCloseDoesNotWait();
     testPreviewRequestsReplaceStaleWorkAndStopIsNonblocking();
     testPublishedVideoFramesRemainImmutable();
+    testNativeVideoOutputFollowsPlaybackAndClose();
 }
 }
 

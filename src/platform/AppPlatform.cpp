@@ -70,7 +70,11 @@ bool AppPlatform::initialize(const PlatformConfig& config, std::string* errorOut
     try {
         kit_ = std::make_unique<kit2d::Kit>(kit2d::Flags::INIT_VIDEO | kit2d::Flags::INIT_GAMECONTROLLER |
                                             kit2d::Flags::INIT_EVENTS);
-        window_ = std::make_unique<kit2d::Window>(config);
+        auto windowConfig = config;
+#if defined(__ANDROID__)
+        windowConfig.transparent = true;
+#endif
+        window_ = std::make_unique<kit2d::Window>(windowConfig);
         isFullscreen_ = config.fullscreen && !config.hidden;
         return true;
     } catch (const std::exception& error) {

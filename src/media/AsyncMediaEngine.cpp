@@ -185,6 +185,7 @@ void AsyncMediaEngine::workerLoop() {
             backend->update();
             if (activeGeneration != generation_.load()) continue;
             view.state = backend->state();
+            view.nativeVideo = backend->usesNativeVideoOutput();
             view.position = backend->currentTimeMs();
             view.duration = backend->durationMs();
             view.audio = backend->currentAudioTrack();

@@ -64,6 +64,7 @@ public:
     virtual std::string playbackModeDescription() const { return "Default"; }
     virtual std::string takePlaybackNotice() { return {}; }
     virtual void update() {}
+    virtual bool usesNativeVideoOutput() const noexcept { return false; }
 
     virtual bool openResource(kitfs::Resource resource, std::string* errorOut = nullptr) = 0;
     virtual bool openDirectUrl(const std::string& url, std::string* errorOut = nullptr) = 0;

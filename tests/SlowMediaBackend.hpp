@@ -37,6 +37,7 @@ struct SlowPlaybackControl {
     std::thread::id worker;
     std::atomic<bool> wrongThread { false };
     std::atomic<bool> failResource { false };
+    std::atomic<bool> nativeVideo { false };
     void checkThread() { if (std::this_thread::get_id() != worker) wrongThread = true; }
 };
 
@@ -90,6 +91,7 @@ public:
     media::VideoFrameBuffer& videoBuffer() noexcept override { check(); return mock_.videoBuffer(); }
     const media::VideoFrameBuffer& videoBuffer() const noexcept override { check(); return mock_.videoBuffer(); }
     std::string lastError() const override { check(); return mock_.lastError(); }
+    bool usesNativeVideoOutput() const noexcept override { check(); return control_->nativeVideo.load(); }
 private:
     void check() const { control_->checkThread(); }
     std::shared_ptr<SlowPlaybackControl> control_;

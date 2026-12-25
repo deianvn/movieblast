@@ -87,6 +87,12 @@ if(MOVIEBLAST_ENABLE_LIBVLC)
             )
             set(MOVIEBLAST_HAS_LIBVLC 1)
             set(MOVIEBLAST_VLC_TARGET movieblast_android_vlc)
+        else()
+            message(FATAL_ERROR
+                "MovieBlast: Android LibVLC library or headers missing for ${ANDROID_ABI}. "
+                "Run :app:extractAndroidLibVlc and provide MOVIEBLAST_ANDROID_LIBVLC_DIR "
+                "and MOVIEBLAST_ANDROID_VLC_INCLUDE_DIR. "
+                "Set MOVIEBLAST_ENABLE_LIBVLC=OFF only for mock-player builds.")
         endif()
     else()
         set(_vlc_search_roots "")
@@ -197,6 +203,9 @@ if(MOVIEBLAST_HAS_LIBVLC)
         target_include_directories(movieblast_media PUBLIC "${MOVIEBLAST_VLC_INCLUDE_DIR}")
         target_link_libraries(movieblast_media PUBLIC "${MOVIEBLAST_VLC_LIBRARY}")
     endif()
+endif()
+if(ANDROID)
+    target_link_libraries(movieblast_media PRIVATE Kit2D::core)
 endif()
 movieblast_enable_warnings(movieblast_media)
 

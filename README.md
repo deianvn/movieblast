@@ -106,6 +106,17 @@ preview does not join that worker on the controls thread. Worker joins happen
 only at final shutdown.
 Android preview decoding runs at lower priority to leave CPU time for controls and
 playback. The ten-second seek grid remains available behind the continuous timeline.
+Android playback uses MediaCodec direct rendering to a native video surface,
+avoiding CPU readback and RGBA conversion. A transparent Kit2D window overlays
+the controls and external subtitles, with a second native surface for embedded
+subtitles. The native surfaces preserve aspect ratio and pixel
+aspect ratio. Desktop playback keeps its existing RGBA texture path. Unsupported
+hardware codecs can still use VLC's software decoder with native surface output.
+Preview decoding stays software-only so it does not compete for the playback
+hardware decoder. Android logs decoded/displayed/dropped frame counters every
+five seconds to diagnose decoding separately from network buffering.
+Surface recreation reattaches the video track while keeping audio, playback
+position and pause state; CPU frame callbacks are not used on Android.
 
 Playback Settings includes a **Playback Mode** selector, saved separately for each movie:
 
@@ -146,6 +157,12 @@ Launch directly, preview Phone mode on desktop, or pre-mount an SMB/WebDAVS shar
 
 The debug APK is universal: ARM64 (`arm64-v8a`) and ARM32 (`armeabi-v7a`),
 with the matching LibVLC native library linked and packaged for each ABI.
+KitFS's curl/Mbed TLS backend is enabled for WebDAV/WebDAVS and FTP/FTPS,
+including authenticated playback handed off from FileBlast. The first native
+configure downloads the pinned dependencies. HTTPS verifies server certificates
+against Android's system trust store.
+The build requires the staged LibVLC library for every selected ABI; it fails
+instead of silently substituting the mock player when a library is missing.
 
 ```sh
 cd android

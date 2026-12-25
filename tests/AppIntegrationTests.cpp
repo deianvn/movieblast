@@ -424,7 +424,7 @@ void testLanAutoListServersAndSaveCredentialsAutoReconnect() {
         );
         app.renderSingleFrame();
 
-        // Enter tv / pass, skip domain, keep Save Credentials ON, submit Connect!
+        // Enter tv / pass, keep Save Credentials ON, submit Connect!
         app.dispatchCommand(UiCommand::Confirm);
         MB_REQUIRE(app.browserController()->credentialsDialog()->oskOpen, "Remote OK opens username keyboard");
         app.dispatchCommand(UiCommand::Confirm);
@@ -442,8 +442,6 @@ void testLanAutoListServersAndSaveCredentialsAutoReconnect() {
         app.dispatchCommand(UiCommand::Back);
         app.dispatchBackspace();
         for (char c : std::string("pass")) app.dispatchTextChar(c);
-        app.dispatchCommand(UiCommand::Down); // Domain
-        app.dispatchCommand(UiCommand::Down); // Save Credentials (keep ON)
         app.dispatchCommand(UiCommand::Down); // Connect
         app.dispatchCommand(UiCommand::Confirm);
 
@@ -1402,17 +1400,16 @@ void testCecModeIgnoresFreshRepeatsAndCommitsOnlyOnOk() {
         const unsigned bit = direction < 0 ? 1u : 2u;
         snapshot(cec | (bit << 2u) | (bit << 4u));
     };
-    constexpr std::int64_t targets[] = { 20000, 30000, 40000, 60000, 80000, 100000,
-                                       130000, 160000, 190000, 250000, 310000, 370000 };
+    constexpr std::int64_t targets[] = { 20000, 30000, 60000, 120000, 420000 };
     for (auto target : targets) {
         tap(+1);
-        MB_REQUIRE(app.seekController().targetTimeMs() == target, "Rapid distinct presses accelerate as requested");
+        MB_REQUIRE(app.seekController().targetTimeMs() == target, "Rapid distinct presses follow 10, 10, 30, 60, 300s pattern");
     }
     tap(-1);
-    MB_REQUIRE(app.seekController().targetTimeMs() == 360000, "Reversal makes a fine ten-second correction");
+    MB_REQUIRE(app.seekController().targetTimeMs() == 410000, "Reversal makes a fine ten-second correction");
     app.renderSingleFrame();
     app.dispatchCommand(UiCommand::Confirm);
-    MB_REQUIRE(engine->seekHistory() == std::vector<std::int64_t> { 360000 }, "OK issues exactly one media seek");
+    MB_REQUIRE(engine->seekHistory() == std::vector<std::int64_t> { 410000 }, "OK issues exactly one media seek");
     tap(-1);
     app.dispatchCommand(UiCommand::Back);
     MB_REQUIRE(!app.seekController().isScrubbing() && engine->seekHistory().size() == 1,
