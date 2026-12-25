@@ -8,6 +8,12 @@
 #include "platform/AppPlatform.hpp"
 #include "subtitles/CharsetConverter.hpp"
 #include "subtitles/SubtitleParser.hpp"
+#include "subtitles/SubtitleRenderer.hpp"
+
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 
 #include <kit2d/scene/Viewport.hpp>
 #include <kit2d/sprite/SpriteBatch.hpp>
@@ -231,6 +237,9 @@ private:
     std::string activeAudioSummary() const;
     std::vector<media::MediaTrackInfo> selectableAudioTracks() const;
     void updateActiveSubtitleTexture();
+    void enqueueSubtitlePreRender(const std::string& text, int maxWidthPx, float fontSizePx);
+    void stopSubtitlePreRenderWorker();
+    void subtitlePreRenderLoop();
     void updateThumbnailTextureForActiveSegment();
     void flushThumbnailRequests();
 
@@ -315,6 +324,24 @@ private:
     float lastSubtitlePixelScale_ { 0.0f };
     int lastSubtitleLogicalWidth_ { 0 };
     float lastSubtitleFontSize_ { 0.0f };
+
+    struct SubtitleCacheEntry {
+        std::string text;
+        int maxWidthPx { 0 };
+        int fontSizeDeciPx { 0 };
+        subtitles::RenderedSubtitleBitmap bitmap;
+    };
+    struct SubtitleRenderJob {
+        std::string text;
+        int maxWidthPx { 0 };
+        float fontSizePx { 0.0f };
+    };
+    std::mutex subtitleCacheMutex_;
+    std::condition_variable subtitleCacheCv_;
+    std::deque<SubtitleCacheEntry> subtitleCache_;
+    std::deque<SubtitleRenderJob> subtitleRenderQueue_;
+    bool subtitleWorkerStop_ { false };
+    std::thread subtitleWorker_;
 };
 
 } // namespace movieblast::ui

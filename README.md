@@ -2,7 +2,7 @@
 
 A cross-device **TV & Phone** network video player for **SMB/SMBS** shares, **WebDAV/WebDAVS** servers, **FTP/FTPS**, and local storage. LibVLC 3.x handles decoding, KitFS handles file access, and Kit2D handles input and presentation, including video and subtitle textures.
 
-Use KitFS 0.2 and Kit2D 0.7.1 checkouts beside MovieBlast, or set
+Use KitFS v0.1 and Kit2D 0.8 checkouts beside MovieBlast, or set
 `MOVIEBLAST_KITFS_SOURCE_DIR` and `MOVIEBLAST_KIT2D_SOURCE_DIR`. Before the
 Android build, stage the current Kit2D launcher and remote input helper:
 

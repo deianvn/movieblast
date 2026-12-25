@@ -182,10 +182,12 @@ void testCecRapidClicksAccelerateAndResetForFineAdjustment() {
     MB_REQUIRE(stepper.stepForPress(-1, time + 300) == 6, "Fourth reverse click advances to 60 seconds");
     MB_REQUIRE(stepper.stepForPress(-1, time + 400) == 30, "Fifth reverse click reaches 300-second max");
     MB_REQUIRE(stepper.stepForPress(-1, time + 500) == 30, "Further clicks stay capped at 300 seconds");
-    MB_REQUIRE(stepper.nextStep(time + 1500) == 1, "A quiet interval shows the fine next step");
-    MB_REQUIRE(stepper.stepForPress(-1, time + 1500) == 1, "A 900ms pause resets acceleration");
+    MB_REQUIRE(stepper.nextStep(time + 1500) == 30, "A 1.0s gap keeps the accelerated next step");
+    MB_REQUIRE(stepper.stepForPress(-1, time + 1500) == 30, "A 1.0s pause still keeps accelerated seeking active");
+    MB_REQUIRE(stepper.nextStep(time + 3400) == 1, "A quiet 1800ms+ interval shows the fine next step");
+    MB_REQUIRE(stepper.stepForPress(-1, time + 3400) == 1, "An 1800ms pause resets acceleration");
     stepper.reset();
-    MB_REQUIRE(stepper.stepForPress(+1, time + 1600) == 1, "A new seek session starts at 10 seconds");
+    MB_REQUIRE(stepper.stepForPress(+1, time + 3500) == 1, "A new seek session starts at 10 seconds");
 }
 
 void runAll() {

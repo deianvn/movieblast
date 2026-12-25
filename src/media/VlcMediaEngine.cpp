@@ -318,6 +318,12 @@ void VlcMediaEngine::applyMediaOptions(std::string_view name, bool remote) {
     if (usingFfmpegDemux_) {
         libvlc_media_add_option(media_, ":demux=avformat");
     }
+    if (remote) {
+        // Remote callback streams use LibVLC's imem/file access path, so raise both
+        // file-caching and network-caching for smooth high-bitrate WebDAV/SMB playback.
+        libvlc_media_add_option(media_, ":file-caching=3000");
+        libvlc_media_add_option(media_, ":network-caching=3000");
+    }
 }
 
 bool VlcMediaEngine::startPlayerForCurrentMedia(std::string* errorOut) {

@@ -86,7 +86,7 @@ public:
 
     void uploadSubtitle(const subtitles::RenderedSubtitleBitmap& bitmap, float pixelScale = 1.0f);
     void renderSubtitle(int centerX, int bottomY);
-    bool hasSubtitle() const noexcept { return static_cast<bool>(subtitleTexture_); }
+    bool hasSubtitle() const noexcept { return static_cast<bool>(subtitleTexture_) && subtitleActiveWidth_ > 0 && subtitleActiveHeight_ > 0; }
     void clearSubtitle();
 
     void toggleFullscreen();
@@ -104,6 +104,8 @@ private:
     kit2d::Texture videoTexture_;
     kit2d::Texture thumbTexture_;
     kit2d::Texture subtitleTexture_;
+    int subtitleActiveWidth_ { 0 };
+    int subtitleActiveHeight_ { 0 };
     int uploadedThumbSeg_ { -1 };
     float subtitlePixelScale_ { 1.0f };
 

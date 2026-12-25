@@ -75,6 +75,14 @@ android {
     }
 
     buildTypes {
+        debug {
+            externalNativeBuild {
+                cmake {
+                    cFlags += "-O2"
+                    cppFlags += "-O2"
+                }
+            }
+        }
         release {
             isMinifyEnabled = false
             if (kit2dProguard.exists()) {

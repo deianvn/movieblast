@@ -88,6 +88,7 @@ void AppPlatform::shutdown() {
     clearVideoFrame();
     clearThumbnail();
     clearSubtitle();
+    subtitleTexture_ = {};
     stickHorizState_.clear();
     remoteActiveDirection_ = 0;
     window_.reset();

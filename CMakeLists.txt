@@ -46,7 +46,13 @@ if(MOVIEBLAST_KITFS_SOURCE_DIR AND EXISTS "${MOVIEBLAST_KITFS_SOURCE_DIR}/CMakeL
 elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../kitfs/CMakeLists.txt")
     set(_mb_kitfs_dir "${CMAKE_CURRENT_SOURCE_DIR}/../kitfs")
 else()
-    message(FATAL_ERROR "KitFS not found in ../kitfs. Set -DMOVIEBLAST_KITFS_SOURCE_DIR=<path>.")
+    include(FetchContent)
+    FetchContent_Declare(
+        kitfs
+        GIT_REPOSITORY https://github.com/deianvn/kitfs.git
+        GIT_TAG v0.1
+        GIT_SHALLOW TRUE
+    )
 endif()
 
 if(NOT KITFS_LIBSMB2_SOURCE_DIR)
@@ -62,7 +68,11 @@ set(KITFS_BUILD_TESTS OFF CACHE BOOL "Disable KitFS tests" FORCE)
 set(KITFS_INSTALL OFF CACHE BOOL "Disable KitFS install rules" FORCE)
 set(KITFS_ENABLE_LIBSMB2 ON CACHE BOOL "Enable SMB2/SMB3 support" FORCE)
 set(KITFS_FETCH_LIBSMB2 ${MOVIEBLAST_FETCH_LIBSMB2} CACHE BOOL "Fetch libsmb2 if missing" FORCE)
-add_subdirectory("${_mb_kitfs_dir}" "${CMAKE_CURRENT_BINARY_DIR}/kitfs-build" EXCLUDE_FROM_ALL)
+if(DEFINED _mb_kitfs_dir)
+    add_subdirectory("${_mb_kitfs_dir}" "${CMAKE_CURRENT_BINARY_DIR}/kitfs-build" EXCLUDE_FROM_ALL)
+else()
+    FetchContent_MakeAvailable(kitfs)
+endif()
 
 # -----------------------------------------------------------------------------
 # LibVLC 3.x discovery (macOS VLC.app bundle or system pkg-config)

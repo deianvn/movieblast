@@ -557,6 +557,7 @@ void MovieBlastApp::shutdown() {
     thumbnails_.reset();
     engine_.reset();
     fileSystem_.disconnectAll();
+    stopSubtitlePreRenderWorker();
     subtitles::shutdownSubtitleRenderer();
     platform_.shutdown();
     running_ = false;
@@ -2822,6 +2823,77 @@ void MovieBlastApp::handlePlayerPointer(const platform::PointerEvent& ptr) {
     handlePlayerTapAtWorld(world.x, world.y);
 }
 
+void MovieBlastApp::enqueueSubtitlePreRender(const std::string& text, int maxWidthPx, float fontSizePx) {
+    if (text.empty() || maxWidthPx <= 32 || fontSizePx <= 6.0f) return;
+    const int fontDeci = static_cast<int>(std::lround(fontSizePx * 10.0f));
+    std::lock_guard<std::mutex> lock(subtitleCacheMutex_);
+    if (subtitleWorkerStop_) return;
+    for (const auto& entry : subtitleCache_) {
+        if (entry.maxWidthPx == maxWidthPx && entry.fontSizeDeciPx == fontDeci && entry.text == text) {
+            return;
+        }
+    }
+    for (const auto& job : subtitleRenderQueue_) {
+        if (job.maxWidthPx == maxWidthPx &&
+            static_cast<int>(std::lround(job.fontSizePx * 10.0f)) == fontDeci &&
+            job.text == text) {
+            return;
+        }
+    }
+    if (subtitleRenderQueue_.size() >= 6) {
+        subtitleRenderQueue_.pop_front();
+    }
+    subtitleRenderQueue_.push_back({ text, maxWidthPx, fontSizePx });
+    if (!subtitleWorker_.joinable()) {
+        subtitleWorker_ = std::thread(&MovieBlastApp::subtitlePreRenderLoop, this);
+    }
+    subtitleCacheCv_.notify_one();
+}
+
+void MovieBlastApp::stopSubtitlePreRenderWorker() {
+    {
+        std::lock_guard<std::mutex> lock(subtitleCacheMutex_);
+        subtitleWorkerStop_ = true;
+        subtitleRenderQueue_.clear();
+    }
+    subtitleCacheCv_.notify_all();
+    if (subtitleWorker_.joinable()) {
+        subtitleWorker_.join();
+    }
+    std::lock_guard<std::mutex> lock(subtitleCacheMutex_);
+    subtitleCache_.clear();
+    subtitleWorkerStop_ = false;
+}
+
+void MovieBlastApp::subtitlePreRenderLoop() {
+    while (true) {
+        SubtitleRenderJob job;
+        {
+            std::unique_lock<std::mutex> lock(subtitleCacheMutex_);
+            subtitleCacheCv_.wait(lock, [this]() {
+                return subtitleWorkerStop_ || !subtitleRenderQueue_.empty();
+            });
+            if (subtitleWorkerStop_) {
+                break;
+            }
+            job = std::move(subtitleRenderQueue_.front());
+            subtitleRenderQueue_.pop_front();
+        }
+
+        auto bmp = subtitles::renderSubtitleUtf8(job.text, job.maxWidthPx, job.fontSizePx);
+        const int fontDeci = static_cast<int>(std::lround(job.fontSizePx * 10.0f));
+        std::lock_guard<std::mutex> lock(subtitleCacheMutex_);
+        if (subtitleWorkerStop_) {
+            break;
+        }
+        if (subtitleCache_.size() >= 10) {
+            subtitleCache_.pop_front();
+        }
+        subtitleCache_.push_back({ std::move(job.text), job.maxWidthPx, fontDeci, std::move(bmp) });
+    }
+    subtitles::shutdownSubtitleRenderer();
+}
+
 void MovieBlastApp::updateActiveSubtitleTexture() {
     if (!showSubtitles_ || !activeExtSub_.has_value()) {
         if (!lastRenderedSubtitleText_.empty() || platform_.hasSubtitle()) {
@@ -2839,6 +2911,22 @@ void MovieBlastApp::updateActiveSubtitleTexture() {
         static_cast<float>(output.y) / static_cast<float>(std::max(1, logicalH_))), 1.0f, 4.0f);
     const int maxW = std::max(280, logicalW_ - (isPhoneLayout() ? 32 : 160));
     const float fontPx = isPhoneLayout() ? 24.0f : 38.0f;
+    const int targetMaxW = static_cast<int>(std::lround(static_cast<float>(maxW) * pixelScale));
+    const float targetFontPx = fontPx * pixelScale;
+
+    // Pre-render the next 2 upcoming cues on the background worker thread so cue
+    // transitions hit the cache with zero main-thread CPU rasterization hitch.
+    if (!activeExtSub_->cues.empty()) {
+        const auto& cues = activeExtSub_->cues;
+        auto it = std::upper_bound(cues.begin(), cues.end(), tMs,
+            [](std::int64_t t, const subtitles::SubtitleCue& c) { return t < c.startMs; });
+        for (int ahead = 0; ahead < 2 && it != cues.end(); ++ahead, ++it) {
+            if (!it->textUtf8.empty()) {
+                enqueueSubtitlePreRender(it->textUtf8, targetMaxW, targetFontPx);
+            }
+        }
+    }
+
     if (text == lastRenderedSubtitleText_ && pixelScale == lastSubtitlePixelScale_ &&
         maxW == lastSubtitleLogicalWidth_ && fontPx == lastSubtitleFontSize_) {
         return;
@@ -2851,8 +2939,23 @@ void MovieBlastApp::updateActiveSubtitleTexture() {
         platform_.clearSubtitle();
         return;
     }
-    const auto bmp = subtitles::renderSubtitleUtf8(text,
-        static_cast<int>(std::lround(static_cast<float>(maxW) * pixelScale)), fontPx * pixelScale);
+
+    const int fontDeci = static_cast<int>(std::lround(targetFontPx * 10.0f));
+    std::optional<subtitles::RenderedSubtitleBitmap> cached;
+    {
+        std::lock_guard<std::mutex> lock(subtitleCacheMutex_);
+        for (const auto& entry : subtitleCache_) {
+            if (entry.maxWidthPx == targetMaxW && entry.fontSizeDeciPx == fontDeci && entry.text == text) {
+                cached = entry.bitmap;
+                break;
+            }
+        }
+    }
+    if (cached.has_value()) {
+        platform_.uploadSubtitle(*cached, pixelScale);
+        return;
+    }
+    const auto bmp = subtitles::renderSubtitleUtf8(text, targetMaxW, targetFontPx);
     platform_.uploadSubtitle(bmp, pixelScale);
 }
 

@@ -38,7 +38,7 @@ constexpr std::string_view remoteSeekModeDisplayName(RemoteSeekMode mode) noexce
 // One step per distinct press. A pause or reversal restores fine adjustment.
 class CecSeekStepper {
 public:
-    static constexpr std::uint64_t kBurstGapMs = 900;
+    static constexpr std::uint64_t kBurstGapMs = 1800;
 
     int stepForPress(int direction, std::uint64_t nowMs) noexcept {
         if (direction == 0) return 0;
