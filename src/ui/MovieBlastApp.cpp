@@ -2075,7 +2075,7 @@ void MovieBlastApp::dispatchTouch(platform::TouchEventPhase phase, float x, floa
     if (screen_ == AppScreen::Browser) {
         if (addSourceModal_.open) {
             if (phase == platform::TouchEventPhase::Up) {
-                handleAddSourceTap(world.x, world.y, /*openOskOnFieldTap=*/true);
+                handleAddSourceTap(world.x, world.y, /*openOskOnFieldTap=*/!kit2d::usesSystemTextKeyboard());
             }
             return;
         }

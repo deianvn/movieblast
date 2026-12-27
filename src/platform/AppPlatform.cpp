@@ -1,5 +1,6 @@
 #include "platform/AppPlatform.hpp"
 
+#include <kit2d/core/System.hpp>
 #include <cmath>
 
 namespace movieblast::platform {
@@ -96,13 +97,31 @@ void AppPlatform::shutdown() {
 }
 
 FrameEvents AppPlatform::pollEvents(bool textEntryActive, bool simulateTouchWithMouse) {
+    if (window_) {
+        window_->setTextInputActive(textEntryActive && kit2d::usesSystemTextKeyboard());
+    }
     FrameEvents frame;
     frame.input = window_->pollEvents(simulateTouchWithMouse ? kit2d::MouseMode::EmulateTouch : kit2d::MouseMode::Pointer);
     frame.anyActivity = !frame.input.pointerEvents.empty();
+    bool hasSystemTextInput = false;
     for (const auto& event : frame.input.controls) {
-        if (const auto* key = std::get_if<kit2d::KeyEvent>(&event)) {
+        if (std::holds_alternative<kit2d::TextInputEvent>(event)) {
+            hasSystemTextInput = true;
+            break;
+        }
+    }
+    for (const auto& event : frame.input.controls) {
+        if (const auto* textEv = std::get_if<kit2d::TextInputEvent>(&event)) {
+            frame.anyActivity = true;
+            if (textEntryActive) frame.text.appendUtf8(textEv->text);
+        } else if (const auto* key = std::get_if<kit2d::KeyEvent>(&event)) {
             frame.anyActivity |= key->pressed;
-            const auto code = key->pressed ? frame.text.commandKey(*key, textEntryActive) : key->key;
+            kit2d::TextInput keyText;
+            const auto code = key->pressed ? keyText.commandKey(*key, textEntryActive) : key->key;
+            frame.text.backspacePressed |= keyText.backspacePressed;
+            if (!hasSystemTextInput) {
+                frame.text.typedChars.insert(frame.text.typedChars.end(), keyText.typedChars.begin(), keyText.typedChars.end());
+            }
             appendCommand(frame, commandForKey(code), key->pressed, !textEntryActive || !key->pressed);
         } else if (const auto* button = std::get_if<kit2d::ButtonEvent>(&event)) {
             frame.anyActivity = true;
