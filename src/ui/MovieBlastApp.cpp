@@ -1,4 +1,7 @@
 #include "ui/MovieBlastApp.hpp"
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #include "media/MockMediaEngine.hpp"
 #include "media/AsyncMediaEngine.hpp"
 #if MOVIEBLAST_HAS_LIBVLC
@@ -413,6 +416,13 @@ void MovieBlastApp::configureDefaultMounts() {
     addLocal("android_movies", "Movies", "/storage/emulated/0/Movies");
     addLocal("android_downloads", "Downloads", "/storage/emulated/0/Download");
     addLocal("android_dcim", "Camera & Videos (DCIM)", "/storage/emulated/0/DCIM");
+#elif defined(__APPLE__) && TARGET_OS_TV
+    if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+        const auto caches = std::filesystem::path(home) / "Library" / "Caches";
+        std::error_code ec;
+        std::filesystem::create_directories(caches, ec);
+        addLocal("tvos_caches", "App Storage (Caches)", caches, true);
+    }
 #else
     if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
         addLocal("local_home", "Home Folder", home);
@@ -521,7 +531,12 @@ int MovieBlastApp::run() {
         if (options_.headlessFrames > 0 && frames >= options_.headlessFrames) {
             running_ = false;
         } else {
-            kit2d::delay(16);
+            const auto frameMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - now
+            ).count();
+            if (frameMs < 8) {
+                kit2d::delay(static_cast<int>(16 - frameMs));
+            }
         }
     }
 
@@ -613,20 +628,13 @@ void MovieBlastApp::tickFrame(float dtSeconds) {
         }
     }
 
-    // Player frame update
+    // Player frame update: step smoothly while held, never auto-commit (wait for explicit OK click).
     if (overlay_ == PlayerOverlay::None && !cecScrubbing_) {
-        const auto tickRes = seekGate_.tickWithAutoCommit(dtSeconds, seek_);
-        if (tickRes.stepped) {
+        seekGate_.clearAutoCommit();
+        if (seekGate_.tick(dtSeconds, seek_)) {
             hudVisibleTimer_ = 3.2f;
-            thumbnailRequestPending_ = true;
         }
-        if (tickRes.autoCommittedMs.has_value() && engine_) {
-            thumbnailRequestPending_ = false;
-            engine_->seekToMs(*tickRes.autoCommittedMs);
-            engine_->play();
-            lastRenderedSubtitleText_.clear();
-            hudVisibleTimer_ = 2.0f;
-        }
+        seekGate_.clearAutoCommit();
     }
 
     if (engine_) {
@@ -656,9 +664,6 @@ void MovieBlastApp::tickFrame(float dtSeconds) {
         const std::int64_t curMs = engine_->currentTimeMs();
         const std::int64_t durMs = engine_->durationMs();
         seek_.setPlaybackProgress(curMs, durMs);
-        if (thumbnails_ && durMs > 0) {
-            thumbnails_->updateDuration(durMs);
-        }
 
         const auto playbackState = engine_->state();
         if (playbackState == media::PlaybackState::Playing || playbackState == media::PlaybackState::Paused) {
@@ -674,11 +679,7 @@ void MovieBlastApp::tickFrame(float dtSeconds) {
             hudVisibleTimer_ = std::max(0.0f, hudVisibleTimer_ - dtSeconds);
         }
 
-        flushThumbnailRequests();
         updateActiveSubtitleTexture();
-        if (seek_.isScrubbing()) {
-            updateThumbnailTextureForActiveSegment();
-        }
     }
 }
 
@@ -841,10 +842,7 @@ bool MovieBlastApp::openVideoResource(kitfs::Resource resource, bool fromBeginni
     }
 
     seek_.reset(initialDur, resumePos);
-    if (thumbnails_) {
-        thumbnails_->openForMedia(resource, initialDur, core::SegmentSeekController::kDefaultSegmentMs);
-        thumbnailRequestPending_ = true;
-    }
+    thumbnailRequestPending_ = false;
 
     const auto savedPrefs = config_->moviePrefs(resource.uriString());
     if (savedPrefs.has_value() && savedPrefs->subtitleEncoding.has_value()) {
@@ -1004,15 +1002,7 @@ bool MovieBlastApp::openDirectStreamUrl(
     }
 
     seek_.reset(initialDur, resumePos);
-    if (thumbnails_) {
-        thumbnails_->openForDirectUrl(
-            streamUrl,
-            activeMediaKey_,
-            initialDur,
-            core::SegmentSeekController::kDefaultSegmentMs
-        );
-        thumbnailRequestPending_ = true;
-    }
+    thumbnailRequestPending_ = false;
 
     const auto savedPrefs = config_->moviePrefs(activeMediaKey_);
     if (savedPrefs.has_value() && savedPrefs->subtitleEncoding.has_value()) {
@@ -2137,7 +2127,6 @@ void MovieBlastApp::dispatchSeekEdge(int direction, bool pressed, bool discrete)
         cecScrubbing_ = true;
         const int segments = cecStepper_.stepForPress(direction, kit2d::ticks());
         seek_.stepSegment((direction < 0 ? -1 : 1) * segments);
-        thumbnailRequestPending_ = true;
         return;
     }
     if (cecScrubbing_ && !pressed) return;
@@ -2145,9 +2134,8 @@ void MovieBlastApp::dispatchSeekEdge(int direction, bool pressed, bool discrete)
         cecScrubbing_ = false;
         cecPressedMask_ = 0;
     }
-    if (seekGate_.onPhysicalDirection(direction, pressed, seek_)) {
-        thumbnailRequestPending_ = true;
-    }
+    seekGate_.onPhysicalDirection(direction, pressed, seek_);
+    seekGate_.clearAutoCommit();
 }
 
 void MovieBlastApp::handleBrowserCommand(platform::UiCommand cmd) {
@@ -2527,10 +2515,9 @@ void MovieBlastApp::triggerTapSeek(int direction) {
     if (direction == 0) return;
     hudVisibleTimer_ = 3.2f;
     seek_.stepSegment(direction < 0 ? -1 : +1);
-    seekGate_.armAutoCommit();
+    seekGate_.clearAutoCommit();
     seekTapRippleDir_ = direction < 0 ? -1 : +1;
     seekTapRippleTimer_ = 0.75f;
-    thumbnailRequestPending_ = true;
 }
 
 void MovieBlastApp::scrubTimelineAtX(float wx, int w) {
@@ -2542,9 +2529,8 @@ void MovieBlastApp::scrubTimelineAtX(float wx, int w) {
     const float frac = std::clamp((wx - static_cast<float>(barX)) / static_cast<float>(barW), 0.0f, 1.0f);
     const int seg = static_cast<int>(frac * static_cast<float>(std::max(1, seek_.totalSegments() - 1)));
     seek_.selectSegment(seg);
-    seekGate_.armAutoCommit();
+    seekGate_.clearAutoCommit();
     hudVisibleTimer_ = 3.2f;
-    thumbnailRequestPending_ = true;
 }
 
 void MovieBlastApp::handlePlayerTouch(platform::TouchEventPhase phase, float wx, float wy) {
@@ -2960,19 +2946,10 @@ void MovieBlastApp::updateActiveSubtitleTexture() {
 }
 
 void MovieBlastApp::flushThumbnailRequests() {
-    if (!thumbnailRequestPending_) return;
     thumbnailRequestPending_ = false;
-    if (thumbnails_) thumbnails_->requestPrioritySegments(seek_.priorityThumbnailSegments(3));
 }
 
-void MovieBlastApp::updateThumbnailTextureForActiveSegment() {
-    if (!thumbnails_) return;
-    const int seg = seek_.targetSegment();
-    if (platform_.uploadedThumbnailSegment() == seg) return;
-    if (auto thumb = thumbnails_->getThumbnail(seg); thumb.has_value()) {
-        platform_.uploadThumbnail(*thumb);
-    }
-}
+void MovieBlastApp::updateThumbnailTextureForActiveSegment() {}
 
 void MovieBlastApp::renderSingleFrame() {
     renderFrame();
@@ -3361,7 +3338,7 @@ void MovieBlastApp::renderPlayerHud(kit2d::Graphics& g, int w, int h) {
                 const std::string dirArrow = seekGate_.activeDirection() >= 0 ? ">> " : "<< ";
                 rightStatus = "SEEKING " + dirArrow + formatStepSpeedLabel(seekGate_.currentStepSegments()) + "/STEP";
             } else {
-                rightStatus = "JUMPING TO " + core::SegmentSeekController::formatTimestamp(seek_.targetTimeMs()) + "...";
+                rightStatus = "PRESS OK TO PLAY FROM " + core::SegmentSeekController::formatTimestamp(seek_.targetTimeMs());
             }
         } else if (engine_ && engine_->state() == media::PlaybackState::Paused) {
             rightStatus = "PAUSED";
@@ -3404,53 +3381,31 @@ void MovieBlastApp::renderPlayerHud(kit2d::Graphics& g, int w, int h) {
     g.setColor(245, 247, 250, 255);
     g.fillRect({ markerX - 4, barY - 6, 8, barH + 12 });
 
-    // Floating 10-second preview thumbnail card whenever scrubbing!
+    // Lightweight floating timestamp badge whenever scrubbing (no preview decoding/rendering).
     if (seek_.isScrubbing()) {
-        const int cardW = std::min(256, w - 32);
-        const int cardH = 186;
-        const int cardX = std::clamp(markerX - cardW / 2, 16, std::max(16, w - cardW - 16));
-        const int cardY = barY - cardH - 18;
-
-        drawPanel(g, { cardX, cardY, cardW, cardH }, true);
-
-        const int thumbX = cardX + 8;
-        const int thumbY = cardY + 8;
-        const int thumbW = cardW - 16;
-        const int thumbH = 135;
-
-        if (platform_.uploadedThumbnailSegment() == seek_.targetSegment()) {
-            platform_.renderThumbnail(thumbX, thumbY, thumbW, thumbH);
-        } else {
-            g.setColor(16, 18, 26, 255);
-            g.fillRect({ thumbX, thumbY, thumbW, thumbH });
-            BitmapFont::drawTextCentered(
-                g,
-                "LOADING PREVIEW...",
-                thumbX + thumbW / 2,
-                thumbY + thumbH / 2 - 7,
-                2,
-                148,
-                156,
-                170
-            );
-        }
-
-        if (cecScrubbing_ || (seekGate_.isAnyHeld() && seekGate_.currentStepSegments() > 1)) {
-            const std::string spd = cecScrubbing_
-                ? "NEXT " + formatStepSpeedLabel(cecStepper_.nextStep(kit2d::ticks()))
-                : (seekGate_.activeDirection() >= 0 ? ">> " : "<< ") +
-                    formatStepSpeedLabel(seekGate_.currentStepSegments());
-            const int sw = BitmapFont::measureWidth(spd, 2) + 14;
-            g.setColor(229, 9, 20, 230);
-            g.fillRect({ thumbX + thumbW - sw - 6, thumbY + 6, sw, 24 });
-            BitmapFont::drawText(g, spd, thumbX + thumbW - sw + 1, thumbY + 11, 2, 245, 247, 250);
-        }
-
         const std::string targetStr = core::SegmentSeekController::formatTimestamp(seek_.targetTimeMs());
         const std::string deltaStr = core::SegmentSeekController::formatSignedDelta(seek_.scrubDeltaMs());
-        BitmapFont::drawText(g, targetStr, cardX + 12, cardY + 154, 2, 245, 247, 250);
-        const int dw = BitmapFont::measureWidth(deltaStr, 2);
-        BitmapFont::drawText(g, deltaStr, cardX + cardW - 12 - dw, cardY + 154, 2, 229, 9, 20);
+        std::string spd;
+        if (cecScrubbing_ || (seekGate_.isAnyHeld() && seekGate_.currentStepSegments() > 1)) {
+            spd = cecScrubbing_
+                ? "  " + formatStepSpeedLabel(cecStepper_.nextStep(kit2d::ticks()))
+                : (seekGate_.activeDirection() >= 0 ? "  >> " : "  << ") +
+                    formatStepSpeedLabel(seekGate_.currentStepSegments());
+        }
+        const int targetW = BitmapFont::measureWidth(targetStr, 2);
+        const int deltaW = BitmapFont::measureWidth(deltaStr, 2);
+        const int spdW = spd.empty() ? 0 : BitmapFont::measureWidth(spd, 2);
+        const int cardW = std::min(w - 32, targetW + 16 + deltaW + spdW + 28);
+        const int cardH = 40;
+        const int cardX = std::clamp(markerX - cardW / 2, 16, std::max(16, w - cardW - 16));
+        const int cardY = barY - cardH - 14;
+
+        drawPanel(g, { cardX, cardY, cardW, cardH }, true);
+        BitmapFont::drawText(g, targetStr, cardX + 14, cardY + 13, 2, 245, 247, 250);
+        BitmapFont::drawText(g, deltaStr, cardX + 14 + targetW + 16, cardY + 13, 2, 229, 9, 20);
+        if (!spd.empty()) {
+            BitmapFont::drawText(g, spd, cardX + 14 + targetW + 16 + deltaW, cardY + 13, 2, 186, 194, 208);
+        }
     }
 
     // Current time & Total duration labels
@@ -3462,15 +3417,15 @@ void MovieBlastApp::renderPlayerHud(kit2d::Graphics& g, int w, int h) {
 
     // Simple 1-line controls legend
     const char* hint = cecScrubbing_ && seek_.isScrubbing()
-        ? (narrow ? "L/R: SEEK  |  OK: JUMP  |  BACK: CANCEL"
-                  : "FAST CLICKS: BIGGER STEPS  |  PAUSE/REVERSE: 10S  |  OK: JUMP  |  BACK: CANCEL")
+        ? (narrow ? "L/R: SEEK  |  OK: PLAY  |  BACK: CANCEL"
+                  : "FAST CLICKS: BIGGER STEPS  |  OK: PLAY HERE  |  BACK: CANCEL")
         : phone
         ? (seek_.isScrubbing()
-            ? "TAP/HOLD SIDES: SEEK  |  RELEASE: JUMP"
+            ? "TAP/HOLD SIDES: SEEK  |  TAP CENTER: PLAY HERE"
             : "DOUBLE-TAP SIDES: -10S/+10S  |  TAP: PAUSE/PLAY")
         : (seek_.isScrubbing()
-            ? "HOLD LEFT/RIGHT: ACCELERATE SEEK   |   RELEASE: JUMP AUTOMATICALLY   |   BACK: CANCEL"
-            : "LEFT/RIGHT: 10S SEEK   |   OK: PAUSE   |   UP: SETTINGS (SUBS & AUDIO)   |   BACK: FILES");
+            ? "LEFT/RIGHT: SEEK   |   OK: PLAY HERE   |   BACK: CANCEL"
+            : "LEFT/RIGHT: SEEK   |   OK: PAUSE   |   UP: SETTINGS (SUBS & AUDIO)   |   BACK: FILES");
     const std::size_t hintMax = static_cast<std::size_t>(std::max(24, (w - 24) / 12));
     BitmapFont::drawTextCentered(g, truncateText(hint, hintMax), w / 2, h - 32, 2, 156, 164, 178);
 }

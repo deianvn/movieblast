@@ -228,7 +228,7 @@ void testEndToEndSmbRegisterBrowseNetflixSeekAndGreekSubtitles() {
     MB_REQUIRE(!rendered.empty() && rendered.width > 50 && rendered.height > 20, "CoreText rendered Greek UTF-8 bitmap");
 #endif
 
-    // 3. Netflix-style 10-second seeking with auto-commit (no Enter needed!):
+    // 3. Lightweight 10-second seeking without preview, waiting for explicit OK click:
     // Step 4 segments (00:40) -> ZERO seeks while stepping!
     auto* mockEng = dynamic_cast<MockMediaEngine*>(app.mediaEngine());
     MB_REQUIRE(mockEng != nullptr, "MockMediaEngine active");
@@ -241,26 +241,21 @@ void testEndToEndSmbRegisterBrowseNetflixSeekAndGreekSubtitles() {
     MB_REQUIRE(app.seekController().targetTimeMs() == 40000, "Target segment is 00:40");
     MB_REQUIRE(mockEng->seekHistory().empty(), "ZERO seeks sent to player while choosing segment!");
 
-    app.tickFrame(0.016f); // Submit the final target after all four input events.
-
-    // Wait briefly (< 0.55s settle) for async 10-second preview thumbnail for segment 4 and render scrub card!
-    for (int i = 0; i < 20; ++i) {
-        if (app.thumbnailService().getThumbnail(4).has_value()) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    app.tickFrame(0.016f);
-    MB_REQUIRE(app.thumbnailService().getThumbnail(4).has_value(), "10-second preview thumbnail loaded for 00:40");
-    MB_REQUIRE(mockEng->seekHistory().empty(), "Still zero seeks during brief preview window");
-    app.renderSingleFrame();
-
-    // Finish seeking (let ~0.60s settle elapse WITHOUT pressing Enter!) -> auto-commits ONE seek to 40000ms!
+    // Wait > 0.60s WITHOUT pressing OK -> stays scrubbing with zero preview work and zero auto-commit!
     for (int i = 0; i < 40; ++i) {
         app.tickFrame(0.016f);
     }
-    MB_REQUIRE(!app.seekController().isScrubbing(), "Automatically exited scrubbing after finishing seek");
+    MB_REQUIRE(app.seekController().isScrubbing(), "Stays scrubbing until OK is clicked");
+    MB_REQUIRE(mockEng->seekHistory().empty(), "Does NOT auto-commit before OK is clicked");
+    MB_REQUIRE(!app.thumbnailService().getThumbnail(4).has_value(), "No preview thumbnail work during seek");
+    app.renderSingleFrame();
+
+    // Press OK/Confirm -> commits ONE seek to 40000ms and starts playing!
+    app.dispatchCommand(UiCommand::Confirm);
+    MB_REQUIRE(!app.seekController().isScrubbing(), "Exited scrubbing on OK click");
     MB_REQUIRE(
         mockEng->seekHistory().size() == 1 && mockEng->seekHistory()[0] == 40000,
-        "Automatically committed exactly ONE seek to 00:40 without pressing Enter!"
+        "Committed exactly ONE seek to 00:40 on OK click"
     );
 
     // 4. Unified Playback Settings dialog (Up): Show Subtitles toggle + Subtitles submenu + Audio Streams submenu!
@@ -901,11 +896,18 @@ void testPhoneMobileBrowserAndLeftRightTapSeekControls() {
     MB_REQUIRE(mockEng->seekHistory().empty(), "No premature seek sent while rapidly tapping");
     app.renderSingleFrame();
 
-    // Auto-commit after settling (~0.60s) -> jumps to 00:30 automatically!
+    // Wait > 0.60s without tapping center -> does NOT auto-commit!
     for (int i = 0; i < 16; ++i) {
         app.tickFrame(0.04f);
     }
-    MB_REQUIRE(!app.seekController().isScrubbing(), "Auto-committed right-side double-tap seek");
+    MB_REQUIRE(app.seekController().isScrubbing(), "Stays scrubbing until center tap / OK");
+    MB_REQUIRE(mockEng->seekHistory().empty(), "No auto-commit before confirmation");
+
+    // Tap CENTER to commit and play at 00:30!
+    app.dispatchTouch(TouchEventPhase::Down, 240.0f, 430.0f);
+    app.tickFrame(0.04f);
+    app.dispatchTouch(TouchEventPhase::Up, 240.0f, 430.0f);
+    MB_REQUIRE(!app.seekController().isScrubbing(), "Center tap committed right-side double-tap seek");
     MB_REQUIRE(mockEng->seekHistory().size() == 1 && mockEng->seekHistory().back() == 30000, "Committed seek to 30000ms");
 
     // 3. Double-tap LEFT SIDE (x = 70 / 480 < 35%) + 1 follow-up tap -> -20s (00:30 -> 00:10)!
@@ -1464,7 +1466,9 @@ void testControlsAndTimelineRenderWhilePlaybackSeekIsBlocked() {
     for (int i = 0; i < 80; ++i) app.tickFrame(0.016f);
     MB_REQUIRE(!app.seekRepeatGate().isAnyHeld() && app.seekController().targetTimeMs() == releasedTarget,
                "Release stops timeline movement even while the player is still blocked");
-    app.dispatchCommand(UiCommand::Back);
+    app.dispatchCommand(UiCommand::Back); // Cancel scrub
+    MB_REQUIRE(!app.seekController().isScrubbing(), "First Back cancels scrub");
+    app.dispatchCommand(UiCommand::Back); // Close playback
     MB_REQUIRE(app.currentScreen() == AppScreen::Browser, "Back can close playback without waiting for a seek");
     MB_REQUIRE(std::chrono::steady_clock::now() - start < 500ms,
                "Input, timeline rendering and close remain responsive during a stalled backend call");
@@ -1541,27 +1545,27 @@ void testPreviewRequestsAreBatchedAfterInputAndDroppedOnCancelOrCommit() {
                    "Input batches do not submit any thumbnail work");
         MB_REQUIRE(!app.seekRepeatGate().isAnyHeld(), "Release is processed before preview work");
         app.tickFrame(0.016f);
-        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == revision + 1,
-                   "One frame submits exactly one request for the final target");
+        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == revision,
+                   "Seeking submits zero preview thumbnail work");
         MB_REQUIRE(app.seekController().targetSegment() == target && engine->seekHistory().size() == seeks,
                    "Frame preserves the chosen target without seeking the playback decoder");
-        MB_REQUIRE(movieblast::test::waitFor([&] { return app.thumbnailService().getThumbnail(target).has_value(); }),
-                   "The final target thumbnail is loaded");
-        app.tickFrame(0.016f);
-        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == revision + 1,
-                   "Idle frames do not resubmit preview priorities");
+        for (int i = 0; i < 40; ++i) app.tickFrame(0.016f);
+        MB_REQUIRE(app.seekController().isScrubbing() && engine->seekHistory().size() == seeks,
+                   "Idle frames wait for OK click and never auto-commit");
+        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == revision,
+                   "Idle frames submit zero preview priorities");
         app.dispatchCommand(UiCommand::Back);
-        const auto afterPreview = app.thumbnailService().priorityRequestRevision();
+        const auto afterCancel = app.thumbnailService().priorityRequestRevision();
         press();
         app.dispatchCommand(UiCommand::Back);
         app.tickFrame(0.016f);
-        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == afterPreview && engine->seekHistory().size() == seeks,
-                   "Cancel in the input batch drops the pending preview and does not seek");
+        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == afterCancel && engine->seekHistory().size() == seeks,
+                   "Cancel in the input batch does not seek");
         press();
         app.dispatchCommand(UiCommand::Confirm);
         app.tickFrame(0.016f);
-        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == afterPreview && engine->seekHistory().size() == seeks + 1,
-                   "Commit in the input batch seeks once and drops the unused preview");
+        MB_REQUIRE(app.thumbnailService().priorityRequestRevision() == afterCancel && engine->seekHistory().size() == seeks + 1,
+                   "OK click commits exactly one seek with zero preview work");
     }
     app.shutdown();
     std::filesystem::remove_all(root);

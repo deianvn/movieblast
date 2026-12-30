@@ -104,12 +104,21 @@ if(MOVIEBLAST_ENABLE_LIBVLC)
                 "and MOVIEBLAST_ANDROID_VLC_INCLUDE_DIR. "
                 "Set MOVIEBLAST_ENABLE_LIBVLC=OFF only for mock-player builds.")
         endif()
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+        set(_tvvlc_fw "${CMAKE_CURRENT_SOURCE_DIR}/.deps/tvvlckit/TVVLCKit-binary/TVVLCKit.xcframework/tvos-arm64/TVVLCKit.framework")
+        set(_tvvlc_inc "${CMAKE_CURRENT_SOURCE_DIR}/.deps/libvlc-android/include")
+        if(EXISTS "${_tvvlc_fw}/TVVLCKit" AND EXISTS "${_tvvlc_inc}/vlc/vlc.h")
+            set(MOVIEBLAST_TVOS_VLC_FRAMEWORK "${_tvvlc_fw}")
+            set(MOVIEBLAST_VLC_INCLUDE_DIR "${_tvvlc_inc}")
+            set(MOVIEBLAST_VLC_LIBRARY "${_tvvlc_fw}")
+            set(MOVIEBLAST_HAS_LIBVLC 1)
+        endif()
     else()
         set(_vlc_search_roots "")
         if(MOVIEBLAST_VLC_DIR)
             list(APPEND _vlc_search_roots "${MOVIEBLAST_VLC_DIR}")
         endif()
-        if(APPLE)
+        if(APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "tvOS")
             list(APPEND _vlc_search_roots
                 "/Applications/VLC.app/Contents/MacOS"
                 "$ENV{HOME}/Applications/VLC.app/Contents/MacOS"
@@ -278,6 +287,20 @@ if(ANDROID)
         target_link_libraries(movieblast PRIVATE movieblast_ui Kit2D::game-runtime log android)
     endif()
     target_link_options(movieblast PRIVATE -Wl,-Bsymbolic -Wl,--exclude-libs,ALL)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "tvOS")
+    add_executable(movieblast MACOSX_BUNDLE app/main.cpp)
+    set_target_properties(movieblast PROPERTIES
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/targets/tvos/Info.plist.in"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.movieblast.tv"
+        MACOSX_BUNDLE_BUNDLE_NAME "MovieBlast"
+        BUILD_RPATH "@executable_path/Frameworks"
+        INSTALL_RPATH "@executable_path/Frameworks"
+    )
+    if(MOVIEBLAST_TVOS_VLC_FRAMEWORK)
+        set_property(TARGET movieblast APPEND PROPERTY XCODE_EMBED_FRAMEWORKS "${MOVIEBLAST_TVOS_VLC_FRAMEWORK}")
+        set_target_properties(movieblast PROPERTIES XCODE_EMBED_FRAMEWORKS_CODE_SIGN_ON_COPY YES)
+    endif()
+    target_link_libraries(movieblast PRIVATE movieblast_ui Kit2D::game-runtime)
 else()
     add_executable(movieblast app/main.cpp)
     target_link_libraries(movieblast PRIVATE movieblast_ui Kit2D::game-runtime)
@@ -293,7 +316,7 @@ movieblast_enable_warnings(movieblast)
 # -----------------------------------------------------------------------------
 # Tests
 # -----------------------------------------------------------------------------
-if(MOVIEBLAST_BUILD_TESTS AND NOT ANDROID)
+if(MOVIEBLAST_BUILD_TESTS AND NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "tvOS")
     enable_testing()
 
     function(movieblast_add_test target source)
